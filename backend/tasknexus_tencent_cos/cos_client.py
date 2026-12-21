@@ -55,6 +55,25 @@ def _resolve_account_secret_key(account: CosAccount) -> str:
     return secret_key
 
 
+SAZ_TO_MAZ_STORAGE_CLASS = {
+    "STANDARD": "MAZ_STANDARD",
+    "STANDARD_IA": "MAZ_STANDARD_IA",
+    "INTELLIGENT_TIERING": "MAZ_INTELLIGENT_TIERING",
+}
+
+
+def _is_saz_on_maz_error(error: Exception) -> bool:
+    code = str(getattr(error, "get_error_code", lambda: "")() or "")
+    return code == "SAZOperationNotSupportOnMAZBucket"
+
+
+def _normalize_storage_class(value: str) -> str:
+    cleaned = str(value or "").strip()
+    if cleaned.upper() in {"", "DEFAULT"}:
+        return ""
+    return cleaned
+
+
 def _format_sdk_error(error: Exception, action_label: str) -> TencentCosError:
     status_code = getattr(error, "get_status_code", lambda: 502)()
     error_code = getattr(error, "get_error_code", lambda: "")()
@@ -462,7 +481,9 @@ class CosBucketClient:
         target_key = self.full_key(clean_path, is_dir=False)
         resolved_content_type = content_type.strip() or guess_content_type(clean_path)
         resolved_acl = acl.strip() or self.bucket.default_acl
-        resolved_storage_class = storage_class.strip() or self.bucket.default_storage_class
+        resolved_storage_class = _normalize_storage_class(storage_class) or _normalize_storage_class(
+            self.bucket.default_storage_class
+        )
         resolved_cache_control = cache_control.strip() or self.bucket.default_cache_control
 
         kwargs: dict[str, Any] = {
@@ -470,8 +491,9 @@ class CosBucketClient:
             "Key": target_key,
             "Body": stream,
             "ContentType": resolved_content_type,
-            "StorageClass": resolved_storage_class,
         }
+        if resolved_storage_class:
+            kwargs["StorageClass"] = resolved_storage_class
         if resolved_cache_control:
             kwargs["CacheControl"] = resolved_cache_control
         if resolved_acl and resolved_acl != CosBucket.DefaultAcls.DEFAULT:
@@ -486,7 +508,20 @@ class CosBucketClient:
         try:
             response = self.client.put_object(**kwargs)
         except error_types as error:
-            raise _format_sdk_error(error, "上传对象到 COS") from error
+            if _is_saz_on_maz_error(error) and "StorageClass" in kwargs:
+                if hasattr(stream, "seek"):
+                    stream.seek(0)
+                mapped = SAZ_TO_MAZ_STORAGE_CLASS.get(kwargs["StorageClass"], "")
+                if mapped:
+                    kwargs["StorageClass"] = mapped
+                else:
+                    kwargs.pop("StorageClass", None)
+                try:
+                    response = self.client.put_object(**kwargs)
+                except error_types as retry_error:
+                    raise _format_sdk_error(retry_error, "上传对象到 COS") from retry_error
+            else:
+                raise _format_sdk_error(error, "上传对象到 COS") from error
 
         urls = self.build_urls(clean_path, is_dir=False)
         return {
@@ -517,7 +552,9 @@ class CosBucketClient:
         target_key = self.full_key(clean_path, is_dir=False)
         resolved_content_type = content_type.strip() or guess_content_type(clean_path)
         resolved_acl = acl.strip() or self.bucket.default_acl
-        resolved_storage_class = storage_class.strip() or self.bucket.default_storage_class
+        resolved_storage_class = _normalize_storage_class(storage_class) or _normalize_storage_class(
+            self.bucket.default_storage_class
+        )
         resolved_cache_control = cache_control.strip() or self.bucket.default_cache_control
         size_bytes = local_path.stat().st_size
 
@@ -526,10 +563,11 @@ class CosBucketClient:
             "LocalFilePath": str(local_path),
             "Key": target_key,
             "ContentType": resolved_content_type,
-            "StorageClass": resolved_storage_class,
             "PartSize": 10,
             "MAXThread": 5,
         }
+        if resolved_storage_class:
+            kwargs["StorageClass"] = resolved_storage_class
         if resolved_cache_control:
             kwargs["CacheControl"] = resolved_cache_control
         if resolved_acl and resolved_acl != CosBucket.DefaultAcls.DEFAULT:
@@ -544,7 +582,18 @@ class CosBucketClient:
         try:
             response = self.client.upload_file(**kwargs)
         except error_types as error:
-            raise _format_sdk_error(error, "分片上传本地文件到 COS") from error
+            if _is_saz_on_maz_error(error) and "StorageClass" in kwargs:
+                mapped = SAZ_TO_MAZ_STORAGE_CLASS.get(kwargs["StorageClass"], "")
+                if mapped:
+                    kwargs["StorageClass"] = mapped
+                else:
+                    kwargs.pop("StorageClass", None)
+                try:
+                    response = self.client.upload_file(**kwargs)
+                except error_types as retry_error:
+                    raise _format_sdk_error(retry_error, "分片上传本地文件到 COS") from retry_error
+            else:
+                raise _format_sdk_error(error, "分片上传本地文件到 COS") from error
 
         urls = self.build_urls(clean_path, is_dir=False)
         return {
@@ -667,8 +716,9 @@ class CosBucketClient:
             "CopySource": copy_source,
             "MetadataDirective": metadata_directive,
         }
-        if storage_class:
-            kwargs["StorageClass"] = storage_class
+        normalized_storage_class = _normalize_storage_class(storage_class)
+        if normalized_storage_class:
+            kwargs["StorageClass"] = normalized_storage_class
         if metadata_directive == "Replaced":
             if content_type:
                 kwargs["ContentType"] = content_type
@@ -689,8 +739,22 @@ class CosBucketClient:
             if move and source_key != target_key:
                 self.client.delete_object(Bucket=self.bucket.bucket_name, Key=source_key)
         except error_types as error:
-            action_label = "移动对象" if move else "复制对象"
-            raise _format_sdk_error(error, action_label) from error
+            if _is_saz_on_maz_error(error) and "StorageClass" in kwargs:
+                mapped = SAZ_TO_MAZ_STORAGE_CLASS.get(kwargs["StorageClass"], "")
+                if mapped:
+                    kwargs["StorageClass"] = mapped
+                else:
+                    kwargs.pop("StorageClass", None)
+                try:
+                    self.client.copy_object(**kwargs)
+                    if move and source_key != target_key:
+                        self.client.delete_object(Bucket=self.bucket.bucket_name, Key=source_key)
+                except error_types as retry_error:
+                    action_label = "移动对象" if move else "复制对象"
+                    raise _format_sdk_error(retry_error, action_label) from retry_error
+            else:
+                action_label = "移动对象" if move else "复制对象"
+                raise _format_sdk_error(error, action_label) from error
 
         urls = self.build_urls(clean_target, is_dir=False)
         return {

@@ -303,3 +303,30 @@ class TencentCosMultiScopeAndWorkflowTest(TestCase):
         self.assertTrue(account_result["ok"])
         self.assertTrue(account_result["scoped_account"])
         self.assertIn("proja-1304210099", account_result["message"])
+
+    @patch("tasknexus_tencent_cos.cos_client._get_cos_error_types")
+    @patch("tasknexus_tencent_cos.cos_client.build_raw_cos_client_for_account")
+    def test_maz_bucket_auto_retry_from_saz_storage_class(self, mock_build_client, mock_error_types):
+        class FakeSazOnMazError(Exception):
+            def get_error_code(self):
+                return "SAZOperationNotSupportOnMAZBucket"
+
+            def get_status_code(self):
+                return 400
+
+            def get_error_msg(self):
+                return "The single availability zone operation is not supported by multiple availability zones bucket."
+
+        mock_error_types.return_value = (FakeSazOnMazError,)
+        fake_cos = MagicMock()
+        fake_cos.put_object.side_effect = [FakeSazOnMazError(), {"ETag": '"maz-etag"'}]
+        mock_build_client.return_value = fake_cos
+
+        result = CosBucketClient(self.project_a_bucket).put_bytes(
+            "records/demo.bin",
+            b"payload",
+            storage_class="STANDARD",
+        )
+        self.assertEqual(result["etag"], "maz-etag")
+        self.assertEqual(fake_cos.put_object.call_count, 2)
+        self.assertEqual(fake_cos.put_object.call_args_list[1].kwargs["StorageClass"], "MAZ_STANDARD")

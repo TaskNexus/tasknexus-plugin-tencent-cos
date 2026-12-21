@@ -84,36 +84,38 @@ export async function uploadFileDirectWithSts(
     headers['x-cos-acl'] = options.acl
   }
 
+  const resolvedStorageClass = (options.storageClass ?? bucket.default_storage_class ?? '').trim()
+  const uploadParams: Parameters<COS['uploadFile']>[0] = {
+    Bucket: bucket.bucket_name,
+    Region: bucket.region,
+    Key: fullKey,
+    Body: file,
+    Headers: headers,
+    SliceSize: 1024 * 1024 * 8,
+    onTaskReady: (taskId) => {
+      options.onTaskReady?.(taskId, cos)
+    },
+    onProgress: (info) => {
+      options.onProgress?.({
+        loaded: info.loaded,
+        total: info.total || file.size,
+        percent: Math.round((info.percent || 0) * 100),
+        speed: info.speed || 0,
+      })
+    },
+  }
+  if (resolvedStorageClass && resolvedStorageClass.toUpperCase() !== 'DEFAULT') {
+    uploadParams.StorageClass = resolvedStorageClass as 'STANDARD'
+  }
+
   const uploadResult = await new Promise<{ ETag?: string }>((resolve, reject) => {
-    cos.uploadFile(
-      {
-        Bucket: bucket.bucket_name,
-        Region: bucket.region,
-        Key: fullKey,
-        Body: file,
-        StorageClass: (options.storageClass || bucket.default_storage_class) as 'STANDARD',
-        Headers: headers,
-        SliceSize: 1024 * 1024 * 8,
-        onTaskReady: (taskId) => {
-          options.onTaskReady?.(taskId, cos)
-        },
-        onProgress: (info) => {
-          options.onProgress?.({
-            loaded: info.loaded,
-            total: info.total || file.size,
-            percent: Math.round((info.percent || 0) * 100),
-            speed: info.speed || 0,
-          })
-        },
-      },
-      (error, data) => {
-        if (error) {
-          reject(new Error(`直传 COS 失败：${error.message || String(error)}`))
-          return
-        }
-        resolve(data ?? {})
-      },
-    )
+    cos.uploadFile(uploadParams, (error, data) => {
+      if (error) {
+        reject(new Error(`直传 COS 失败：${error.message || String(error)}`))
+        return
+      }
+      resolve(data ?? {})
+    })
   })
 
   const etag = String(uploadResult.ETag || '').replace(/^"|"$/g, '')

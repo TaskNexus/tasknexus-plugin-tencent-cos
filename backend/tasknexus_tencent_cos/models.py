@@ -66,10 +66,14 @@ class CosBucket(models.Model):
         PUBLIC_READ = "public-read", "公有读私有写"
 
     class StorageClasses(models.TextChoices):
+        DEFAULT = "", "继承存储桶默认（自动适配单/多AZ）"
         STANDARD = "STANDARD", "标准存储"
+        MAZ_STANDARD = "MAZ_STANDARD", "标准存储（多AZ）"
         STANDARD_IA = "STANDARD_IA", "低频存储"
+        MAZ_STANDARD_IA = "MAZ_STANDARD_IA", "低频存储（多AZ）"
         ARCHIVE = "ARCHIVE", "归档存储"
         INTELLIGENT_TIERING = "INTELLIGENT_TIERING", "智能分层存储"
+        MAZ_INTELLIGENT_TIERING = "MAZ_INTELLIGENT_TIERING", "智能分层存储（多AZ）"
 
     project = models.ForeignKey(
         Project,
@@ -104,7 +108,8 @@ class CosBucket(models.Model):
     default_storage_class = models.CharField(
         max_length=32,
         choices=StorageClasses.choices,
-        default=StorageClasses.STANDARD,
+        blank=True,
+        default=StorageClasses.DEFAULT,
     )
     default_cache_control = models.CharField(max_length=255, blank=True, default="")
     allow_write = models.BooleanField(default=True)

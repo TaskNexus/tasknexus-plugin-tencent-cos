@@ -12,7 +12,7 @@ import {
   type PluginNodeConfigPanelProps,
   type PluginWorkflowDesignerExtension,
 } from '@tasknexus/plugin-sdk'
-import { tencentCosApi, tencentCosKeys } from '@/service/tencent-cos'
+import { STORAGE_CLASS_OPTIONS, tencentCosApi, tencentCosKeys } from '@/service/tencent-cos'
 import { CosPathPickerDialog } from './cos-param-controls'
 
 function BucketSelectField({
@@ -176,15 +176,10 @@ function CosUploadNodePanel({ projectId, inputs, readOnly, onInputChange }: Plug
         </Field>
         <Field label="存储类型">
           <Select
-            value={String(inputs.storage_class ?? 'STANDARD')}
+            value={String(inputs.storage_class ?? '')}
             disabled={readOnly}
             onChange={(nextValue) => onInputChange('storage_class', nextValue)}
-            options={[
-              { value: 'STANDARD', label: '标准存储' },
-              { value: 'STANDARD_IA', label: '低频存储' },
-              { value: 'ARCHIVE', label: '归档存储' },
-              { value: 'INTELLIGENT_TIERING', label: '智能分层' },
-            ]}
+            options={STORAGE_CLASS_OPTIONS}
           />
         </Field>
       </div>

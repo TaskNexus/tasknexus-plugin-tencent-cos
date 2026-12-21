@@ -18,6 +18,7 @@ import {
   toast,
 } from '@tasknexus/plugin-sdk'
 import {
+  STORAGE_CLASS_OPTIONS,
   aclLabel,
   formatFileSize,
   storageClassLabel,
@@ -359,12 +360,7 @@ export function ObjectInspectorDrawer({
                     value={storageClass}
                     disabled={!canWrite || !bucket.allow_write}
                     onChange={setStorageClass}
-                    options={[
-                      { value: 'STANDARD', label: '标准存储' },
-                      { value: 'STANDARD_IA', label: '低频存储' },
-                      { value: 'ARCHIVE', label: '归档存储' },
-                      { value: 'INTELLIGENT_TIERING', label: '智能分层' },
-                    ]}
+                    options={STORAGE_CLASS_OPTIONS.filter((item) => item.value !== '')}
                   />
                 </Field>
               </div>

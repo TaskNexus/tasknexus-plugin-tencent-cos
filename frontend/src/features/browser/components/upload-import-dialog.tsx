@@ -15,6 +15,7 @@ import {
 } from '@tasknexus/plugin-sdk'
 import { uploadFileDirectWithSts } from '@/service/sts-uploader'
 import {
+  STORAGE_CLASS_OPTIONS,
   formatFileSize,
   tencentCosApi,
   tencentCosKeys,
@@ -55,7 +56,7 @@ export function UploadImportDialog({
   const [mode, setMode] = useState<'sts' | 'file_center'>('sts')
   const [targetPrefix, setTargetPrefix] = useState(currentPath)
   const [acl, setAcl] = useState<string>(bucket.default_acl || 'default')
-  const [storageClass, setStorageClass] = useState<string>(bucket.default_storage_class || 'STANDARD')
+  const [storageClass, setStorageClass] = useState<string>(bucket.default_storage_class || '')
   const [cacheControl, setCacheControl] = useState(bucket.default_cache_control || '')
   const [autoDetectContentType, setAutoDetectContentType] = useState(true)
   const [autoPurgeCdn, setAutoPurgeCdn] = useState(Boolean(bucket.cdn_domain && bucket.cdn_refresh_enabled))
@@ -352,12 +353,7 @@ export function UploadImportDialog({
                 <Select
                   value={storageClass}
                   onChange={setStorageClass}
-                  options={[
-                    { value: 'STANDARD', label: '标准存储' },
-                    { value: 'STANDARD_IA', label: '低频存储' },
-                    { value: 'ARCHIVE', label: '归档存储' },
-                    { value: 'INTELLIGENT_TIERING', label: '智能分层' },
-                  ]}
+                  options={STORAGE_CLASS_OPTIONS}
                 />
               </Field>
             </div>

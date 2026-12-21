@@ -35,6 +35,27 @@ export type CosAccountPayload = {
   description?: string
 }
 
+export type CosStorageClass =
+  | ''
+  | 'STANDARD'
+  | 'MAZ_STANDARD'
+  | 'STANDARD_IA'
+  | 'MAZ_STANDARD_IA'
+  | 'ARCHIVE'
+  | 'INTELLIGENT_TIERING'
+  | 'MAZ_INTELLIGENT_TIERING'
+
+export const STORAGE_CLASS_OPTIONS: Array<{ value: CosStorageClass; label: string }> = [
+  { value: '', label: '继承存储桶默认（自动适配单/多AZ）' },
+  { value: 'STANDARD', label: '标准存储 (STANDARD)' },
+  { value: 'MAZ_STANDARD', label: '标准存储·多AZ (MAZ_STANDARD)' },
+  { value: 'STANDARD_IA', label: '低频存储 (STANDARD_IA)' },
+  { value: 'MAZ_STANDARD_IA', label: '低频存储·多AZ (MAZ_STANDARD_IA)' },
+  { value: 'ARCHIVE', label: '归档存储 (ARCHIVE)' },
+  { value: 'INTELLIGENT_TIERING', label: '智能分层 (INTELLIGENT_TIERING)' },
+  { value: 'MAZ_INTELLIGENT_TIERING', label: '智能分层·多AZ (MAZ_INTELLIGENT_TIERING)' },
+]
+
 export type CosBucketItem = {
   id: number
   project: number | null
@@ -53,7 +74,7 @@ export type CosBucketItem = {
   cdn_domain: string
   cdn_refresh_enabled: boolean
   default_acl: 'default' | 'private' | 'public-read'
-  default_storage_class: 'STANDARD' | 'STANDARD_IA' | 'ARCHIVE' | 'INTELLIGENT_TIERING'
+  default_storage_class: CosStorageClass
   default_cache_control: string
   allow_write: boolean
   allow_delete: boolean
@@ -79,7 +100,7 @@ export type CosBucketPayload = {
   cdn_domain?: string
   cdn_refresh_enabled?: boolean
   default_acl?: 'default' | 'private' | 'public-read'
-  default_storage_class?: 'STANDARD' | 'STANDARD_IA' | 'ARCHIVE' | 'INTELLIGENT_TIERING'
+  default_storage_class?: CosStorageClass
   default_cache_control?: string
   allow_write?: boolean
   allow_delete?: boolean
@@ -271,14 +292,23 @@ export function formatFileSize(bytes: number): string {
 
 export function storageClassLabel(value: string): string {
   switch (value) {
+    case '':
+    case 'DEFAULT':
+      return '继承桶默认'
     case 'STANDARD':
       return '标准存储'
+    case 'MAZ_STANDARD':
+      return '标准存储（多AZ）'
     case 'STANDARD_IA':
       return '低频存储'
+    case 'MAZ_STANDARD_IA':
+      return '低频存储（多AZ）'
     case 'ARCHIVE':
       return '归档存储'
     case 'INTELLIGENT_TIERING':
       return '智能分层'
+    case 'MAZ_INTELLIGENT_TIERING':
+      return '智能分层（多AZ）'
     default:
       return value || '标准存储'
   }

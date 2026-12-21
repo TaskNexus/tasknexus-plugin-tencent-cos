@@ -23,11 +23,13 @@ import {
   type PluginProjectSettingsSectionProps,
 } from '@tasknexus/plugin-sdk'
 import {
+  STORAGE_CLASS_OPTIONS,
   tencentCosApi,
   tencentCosKeys,
   type CosAccountItem,
   type CosBucketItem,
   type CosRemoteBucketItem,
+  type CosStorageClass,
 } from '@/service/tencent-cos'
 
 const REGION_OPTIONS = [
@@ -74,9 +76,7 @@ function CosSettingsWorkspace({ projectId = null, onDirtyChange }: CosSettingsWo
   const [bucketCdnDomain, setBucketCdnDomain] = useState('')
   const [bucketCdnRefreshEnabled, setBucketCdnRefreshEnabled] = useState(true)
   const [bucketDefaultAcl, setBucketDefaultAcl] = useState<'default' | 'private' | 'public-read'>('default')
-  const [bucketDefaultStorageClass, setBucketDefaultStorageClass] = useState<
-    'STANDARD' | 'STANDARD_IA' | 'ARCHIVE' | 'INTELLIGENT_TIERING'
-  >('STANDARD')
+  const [bucketDefaultStorageClass, setBucketDefaultStorageClass] = useState<CosStorageClass>('')
   const [bucketDefaultCacheControl, setBucketDefaultCacheControl] = useState('')
   const [bucketAllowWrite, setBucketAllowWrite] = useState(true)
   const [bucketAllowDelete, setBucketAllowDelete] = useState(true)
@@ -244,7 +244,7 @@ function CosSettingsWorkspace({ projectId = null, onDirtyChange }: CosSettingsWo
       setBucketCdnDomain('')
       setBucketCdnRefreshEnabled(true)
       setBucketDefaultAcl('default')
-      setBucketDefaultStorageClass('STANDARD')
+      setBucketDefaultStorageClass('')
       setBucketDefaultCacheControl('')
       setBucketAllowWrite(true)
       setBucketAllowDelete(true)
@@ -815,17 +815,8 @@ function CosSettingsWorkspace({ projectId = null, onDirtyChange }: CosSettingsWo
             <Field label="默认存储类型">
               <Select
                 value={bucketDefaultStorageClass}
-                onChange={(value) =>
-                  setBucketDefaultStorageClass(
-                    value as 'STANDARD' | 'STANDARD_IA' | 'ARCHIVE' | 'INTELLIGENT_TIERING',
-                  )
-                }
-                options={[
-                  { value: 'STANDARD', label: '标准存储' },
-                  { value: 'STANDARD_IA', label: '低频存储' },
-                  { value: 'ARCHIVE', label: '归档存储' },
-                  { value: 'INTELLIGENT_TIERING', label: '智能分层' },
-                ]}
+                onChange={(value) => setBucketDefaultStorageClass(value as CosStorageClass)}
+                options={STORAGE_CLASS_OPTIONS}
               />
             </Field>
           </div>
