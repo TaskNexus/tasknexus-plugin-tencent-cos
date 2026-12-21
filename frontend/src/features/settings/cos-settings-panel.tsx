@@ -127,6 +127,10 @@ function CosSettingsWorkspace({ projectId = null, onDirtyChange }: CosSettingsWo
 
   const accounts = accountsQuery.data ?? []
   const buckets = bucketsQuery.data ?? []
+  const selectableAccounts = useMemo(
+    () => accounts.filter((item) => (isProjectMode ? true : item.scope === 'global')),
+    [accounts, isProjectMode],
+  )
 
   const filteredBuckets = useMemo(() => {
     if (scopeFilter === 'all') return buckets
@@ -227,7 +231,9 @@ function CosSettingsWorkspace({ projectId = null, onDirtyChange }: CosSettingsWo
       setBucketIsDefault(bucket.is_default)
     } else {
       setEditingBucket(null)
-      setBucketAccountId(preset ? String(preset.accountId) : accounts[0] ? String(accounts[0].id) : '')
+      setBucketAccountId(
+        preset ? String(preset.accountId) : selectableAccounts[0] ? String(selectableAccounts[0].id) : '',
+      )
       setBucketNameLabel(preset ? preset.bucketName : '')
       setBucketSlug(preset ? preset.bucketName.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 48) : '')
       setBucketCosName(preset ? preset.bucketName : '')
@@ -404,13 +410,15 @@ function CosSettingsWorkspace({ projectId = null, onDirtyChange }: CosSettingsWo
                     {account.has_secret_key ? '已加密托管' : '未配置密钥'}
                   </span>
                   <div className="flex items-center gap-1">
-                    <Button
-                      variant="ghost"
-                      size="small"
-                      onClick={() => syncRemoteMutation.mutate(account.id)}
-                    >
-                      拉取桶
-                    </Button>
+                    {canEditAccount && (
+                      <Button
+                        variant="ghost"
+                        size="small"
+                        onClick={() => syncRemoteMutation.mutate(account.id)}
+                      >
+                        拉取桶
+                      </Button>
+                    )}
                     <Button
                       variant="ghost"
                       size="small"
@@ -464,7 +472,14 @@ function CosSettingsWorkspace({ projectId = null, onDirtyChange }: CosSettingsWo
           <Button
             variant="primary"
             size="small"
-            disabled={accounts.length === 0}
+            disabled={selectableAccounts.length === 0}
+            title={
+              selectableAccounts.length === 0
+                ? isProjectMode
+                  ? '请先添加腾讯云账号'
+                  : '全局存储桶需绑定全局腾讯云账号；若要使用项目专属账号，请前往对应项目设置'
+                : undefined
+            }
             onClick={() => openBucketDialog()}
           >
             <span className="icon-[ri--add-line] mr-1" />
@@ -737,12 +752,15 @@ function CosSettingsWorkspace({ projectId = null, onDirtyChange }: CosSettingsWo
               <Select
                 value={bucketAccountId}
                 onChange={setBucketAccountId}
-                options={accounts
-                  .filter((item) => (isProjectMode ? true : item.scope === 'global'))
-                  .map((item) => ({
-                    value: String(item.id),
-                    label: `${item.name} (${item.scope === 'project' ? '项目专属' : '全局'})`,
-                  }))}
+                placeholder={
+                  selectableAccounts.length === 0
+                    ? '暂无可用的全局腾讯云账号'
+                    : '请选择关联的腾讯云账号'
+                }
+                options={selectableAccounts.map((item) => ({
+                  value: String(item.id),
+                  label: `${item.name} (${item.scope === 'project' ? '项目专属' : '全局'})`,
+                }))}
               />
             </Field>
             <Field label="所属地域 (Region)">
