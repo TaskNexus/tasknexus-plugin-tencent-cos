@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 40 40" fill="none">
+  <defs>
+    <linearGradient id="cos-bg-light" x1="4" y1="2" x2="36" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0052D9"/>
+      <stop offset="100%" stop-color="#0033FF"/>
+    </linearGradient>
+  </defs>
+  <rect width="40" height="40" rx="8" fill="url(#cos-bg-light)"/>
+  <path d="M13.5 27.5H27.2C30.4 27.5 32.8 25.1 32.8 22.1C32.8 19.3 30.7 17.1 28 16.8C27.2 13.4 24.1 11 20.5 11C16.2 11 12.8 14.3 12.6 18.5C9.9 18.9 7.8 21.1 7.8 23.8C7.8 25.9 9.5 27.5 11.7 27.5H13.5Z" fill="#FFFFFF" fill-opacity="0.96"/>
+  <path d="M20.3 15.8L25.1 18.5V23.9L20.3 26.6L15.5 23.9V18.5L20.3 15.8Z" fill="#0033FF"/>
+  <path d="M20.3 15.8L25.1 18.5L20.3 21.2L15.5 18.5L20.3 15.8Z" fill="#4D88FF"/>
+  <path d="M20.3 21.2L25.1 18.5V23.9L20.3 26.6V21.2Z" fill="#0024B8"/>
+</svg>
