@@ -142,12 +142,60 @@ def list_remote_buckets_for_account(account: CosAccount) -> list[dict[str, Any]]
     return items
 
 
+def _is_access_denied_error(error: Exception) -> bool:
+    code = str(getattr(error, "get_error_code", lambda: "")() or "")
+    status_code = getattr(error, "get_status_code", lambda: 0)()
+    return code == "AccessDenied" or status_code == 403
+
+
 def test_account_connection(account: CosAccount) -> dict[str, Any]:
-    buckets = list_remote_buckets_for_account(account)
+    error_types = _get_cos_error_types()
+    client = build_raw_cos_client_for_account(account)
+    try:
+        response = client.list_buckets()
+        raw_buckets = (response.get("Buckets") or {}).get("Bucket") or []
+        if isinstance(raw_buckets, dict):
+            raw_buckets = [raw_buckets]
+        return {
+            "ok": True,
+            "scoped_account": False,
+            "bucket_count": len(raw_buckets),
+            "message": f"凭证校验通过，共发现 {len(raw_buckets)} 个可访问存储桶。",
+        }
+    except error_types as error:
+        if not _is_access_denied_error(error):
+            raise _format_sdk_error(error, "检测腾讯云账号连通性") from error
+
+    existing_buckets = list(account.buckets.filter(enabled=True)[:5])
+    if existing_buckets:
+        verified: list[str] = []
+        last_error: TencentCosError | None = None
+        for bucket in existing_buckets:
+            try:
+                CosBucketClient(bucket).test_connection()
+                verified.append(bucket.bucket_name)
+            except TencentCosError as bucket_error:
+                last_error = bucket_error
+        if verified:
+            return {
+                "ok": True,
+                "scoped_account": True,
+                "bucket_count": len(verified),
+                "message": (
+                    f"最小权限子账号鉴权通过（无全局列举桶权限），已通过授权前缀验证存储桶：{', '.join(verified)}。"
+                ),
+            }
+        if last_error is not None:
+            raise last_error
+
     return {
         "ok": True,
-        "bucket_count": len(buckets),
-        "message": f"凭证校验通过，共发现 {len(buckets)} 个可访问存储桶。",
+        "scoped_account": True,
+        "bucket_count": 0,
+        "message": (
+            "SecretId / SecretKey 签名校验有效，但该子账号无全局 GetService（列举全部存储桶）权限。"
+            "请直接点击「新增存储桶」，手动填写存储桶名称与授权根前缀后测试存储桶连通性。"
+        ),
     }
 
 
@@ -191,17 +239,33 @@ class CosBucketClient:
 
     def test_connection(self) -> dict[str, Any]:
         error_types = _get_cos_error_types()
+        clean_root = normalize_relative_path(self.bucket.root_prefix, allow_root=True)
+        scoped_prefix = self.full_key("", is_dir=bool(clean_root))
+        probe_mode = "prefix_list"
         try:
-            self.client.head_bucket(Bucket=self.bucket.bucket_name)
-        except error_types as error:
-            raise _format_sdk_error(error, "检测存储桶连通性") from error
+            self.list_objects("", max_keys=1)
+        except TencentCosError as list_error:
+            try:
+                self.client.head_bucket(Bucket=self.bucket.bucket_name)
+                probe_mode = "head_bucket"
+            except error_types as head_error:
+                if list_error.status_code == 403 and not clean_root:
+                    raise TencentCosError(
+                        "存储桶访问被拒绝（AccessDenied）：如果该子账号仅拥有指定目录权限，请在存储桶配置中填写「挂载根前缀」后重试。",
+                        403,
+                    ) from head_error
+                raise list_error from head_error
+
         cors_status = self.inspect_cors()
+        prefix_hint = f"（授权前缀：{scoped_prefix}）" if scoped_prefix else ""
         return {
             "ok": True,
             "bucket_name": self.bucket.bucket_name,
             "region": self.bucket.region,
+            "probe_mode": probe_mode,
             "cors_ready": cors_status["cors_ready"],
-            "message": f"存储桶 {self.bucket.bucket_name}（{self.bucket.region}）连通正常。",
+            "cors_status": cors_status["status"],
+            "message": f"存储桶 {self.bucket.bucket_name}（{self.bucket.region}）{prefix_hint}连通正常。",
         }
 
     def list_objects(
@@ -781,8 +845,12 @@ class CosBucketClient:
                 raw_rules = [raw_rules]
             rules = list(raw_rules)
         except error_types as error:
-            if getattr(error, "get_error_code", lambda: "")() != "NoSuchCORSConfiguration":
-                raise _format_sdk_error(error, "查询存储桶 CORS 规则") from error
+            error_code = str(getattr(error, "get_error_code", lambda: "")() or "")
+            if error_code == "NoSuchCORSConfiguration":
+                return {"cors_ready": False, "status": "missing", "rules": []}
+            if _is_access_denied_error(error):
+                return {"cors_ready": None, "status": "unknown", "rules": []}
+            raise _format_sdk_error(error, "查询存储桶 CORS 规则") from error
 
         required_methods = {"GET", "PUT", "POST", "HEAD"}
         cors_ready = False
@@ -801,6 +869,7 @@ class CosBucketClient:
 
         return {
             "cors_ready": cors_ready,
+            "status": "ready" if cors_ready else "missing",
             "rules": rules,
         }
 

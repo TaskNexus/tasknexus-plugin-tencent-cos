@@ -303,9 +303,28 @@ export default function CosBrowserPage() {
               <Badge tone="gray">根前缀: {activeBucket.root_prefix}/</Badge>
             )}
             {corsQuery.data && (
-              <span className="inline-flex items-center gap-1.5 rounded-full border border-divider-regular px-2.5 py-0.5 text-xs text-text-secondary">
-                <StatusDot tone={corsQuery.data.cors_ready ? 'success' : 'warning'} />
-                {corsQuery.data.cors_ready ? 'CORS 就绪' : '缺少 CORS'}
+              <span
+                className="inline-flex items-center gap-1.5 rounded-full border border-divider-regular px-2.5 py-0.5 text-xs text-text-secondary"
+                title={
+                  corsQuery.data.cors_ready === null
+                    ? '当前子账号无 GetBucketCORS 查询权限，如前端直传跨域失败可在上传弹窗勾选「服务端中转模式」'
+                    : undefined
+                }
+              >
+                <StatusDot
+                  tone={
+                    corsQuery.data.cors_ready === true
+                      ? 'success'
+                      : corsQuery.data.cors_ready === false
+                        ? 'warning'
+                        : 'normal'
+                  }
+                />
+                {corsQuery.data.cors_ready === true
+                  ? 'CORS 就绪'
+                  : corsQuery.data.cors_ready === false
+                    ? '缺少 CORS'
+                    : 'CORS 未知'}
               </span>
             )}
           </div>

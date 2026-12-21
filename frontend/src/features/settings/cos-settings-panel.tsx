@@ -285,8 +285,15 @@ function CosSettingsWorkspace({ projectId = null, onDirtyChange }: CosSettingsWo
 
   const testBucketMutation = useMutation({
     mutationFn: (bucketId: number) => tencentCosApi.testBucket(bucketId),
-    onSuccess: (result) =>
-      toast.success(`${result.message}${result.cors_ready ? '（CORS 已就绪）' : '（建议一键配置 CORS）'}`),
+    onSuccess: (result) => {
+      const corsSuffix =
+        result.cors_ready === true
+          ? '（CORS 已就绪）'
+          : result.cors_ready === false
+            ? '（建议点击「一键 CORS」配置跨域）'
+            : '（无 CORS 查询权限，若前端直传跨域失败请使用服务端中转上传）'
+      toast.success(`${result.message}${corsSuffix}`)
+    },
     onError: (error) => toast.error(errorMessage(error, '存储桶连通测试失败')),
   })
 
@@ -312,7 +319,15 @@ function CosSettingsWorkspace({ projectId = null, onDirtyChange }: CosSettingsWo
       setRemoteBuckets(items)
       setSyncDialogAccountId(accountId)
     },
-    onError: (error) => toast.error(errorMessage(error, '拉取云端存储桶列表失败')),
+    onError: (error, accountId) => {
+      const message = errorMessage(error, '拉取云端存储桶列表失败')
+      if (message.includes('AccessDenied')) {
+        toast.warning('当前子账号无全局列举存储桶权限，已为你打开手动接入表单，请填写存储桶名称与授权根前缀。')
+        openBucketDialog(undefined, { accountId, bucketName: '', region: 'ap-guangzhou' })
+        return
+      }
+      toast.error(message)
+    },
   })
 
   const saveBindingMutation = useMutation({
@@ -746,8 +761,8 @@ function CosSettingsWorkspace({ projectId = null, onDirtyChange }: CosSettingsWo
             </Field>
           </div>
           <div className="grid grid-cols-3 gap-3">
-            <Field label="挂载根前缀（目录隔离）">
-              <Input value={bucketRootPrefix} onChange={(event) => setBucketRootPrefix(event.target.value)} placeholder="例如 gem" />
+            <Field label="挂载根前缀（子账号仅授权特定路径时必填）">
+              <Input value={bucketRootPrefix} onChange={(event) => setBucketRootPrefix(event.target.value)} placeholder="例如 gem/apk（不含前后斜杠）" />
             </Field>
             <Field label="绑定 CDN 加速域名">
               <Input value={bucketCdnDomain} onChange={(event) => setBucketCdnDomain(event.target.value)} placeholder="https://cdn-dl.gem.io" />

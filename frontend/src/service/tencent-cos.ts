@@ -184,7 +184,8 @@ export type CosCdnRefreshResult = {
 }
 
 export type CosCorsInspection = {
-  cors_ready: boolean
+  cors_ready: boolean | null
+  status?: 'ready' | 'missing' | 'unknown'
   rules: Array<Record<string, unknown>>
 }
 
@@ -349,9 +350,14 @@ export const tencentCosApi = {
 
   testBucket: (bucketId: number) =>
     http
-      .post<{ ok: boolean; bucket_name: string; region: string; cors_ready: boolean; message: string }>(
-        `/api/tencent-cos/buckets/${bucketId}/test/`,
-      )
+      .post<{
+        ok: boolean
+        bucket_name: string
+        region: string
+        cors_ready: boolean | null
+        cors_status?: 'ready' | 'missing' | 'unknown'
+        message: string
+      }>(`/api/tencent-cos/buckets/${bucketId}/test/`)
       .then((response) => response.data),
 
   inspectCors: (bucketId: number) =>

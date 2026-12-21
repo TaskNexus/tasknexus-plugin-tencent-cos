@@ -265,3 +265,41 @@ class TencentCosMultiScopeAndWorkflowTest(TestCase):
         client = CosBucketClient(self.project_a_bucket, raw_client=fake_cos)
         urls = client.build_urls("reports/a.json")
         self.assertEqual(urls["cos_uri"], "cos://proja-1304210099/gem/reports/a.json")
+
+    @patch("tasknexus_tencent_cos.cos_client._get_cos_error_types")
+    @patch("tasknexus_tencent_cos.cos_client.build_raw_cos_client_for_account")
+    def test_scoped_prefix_subaccount_connection_and_cors_graceful_fallback(
+        self,
+        mock_build_client,
+        mock_error_types,
+    ):
+        class FakeAccessDenied(Exception):
+            def get_error_code(self):
+                return "AccessDenied"
+
+            def get_status_code(self):
+                return 403
+
+            def get_error_msg(self):
+                return "Access Denied."
+
+        mock_error_types.return_value = (FakeAccessDenied,)
+        fake_cos = MagicMock()
+        fake_cos.list_buckets.side_effect = FakeAccessDenied()
+        fake_cos.head_bucket.side_effect = FakeAccessDenied()
+        fake_cos.get_bucket_cors.side_effect = FakeAccessDenied()
+        fake_cos.list_objects_v2.return_value = {"IsTruncated": "false", "Contents": []}
+        mock_build_client.return_value = fake_cos
+
+        from .cos_client import test_account_connection
+
+        bucket_result = CosBucketClient(self.project_a_bucket).test_connection()
+        self.assertTrue(bucket_result["ok"])
+        self.assertEqual(bucket_result["probe_mode"], "prefix_list")
+        self.assertIsNone(bucket_result["cors_ready"])
+        self.assertEqual(bucket_result["cors_status"], "unknown")
+
+        account_result = test_account_connection(self.project_a_account)
+        self.assertTrue(account_result["ok"])
+        self.assertTrue(account_result["scoped_account"])
+        self.assertIn("proja-1304210099", account_result["message"])
