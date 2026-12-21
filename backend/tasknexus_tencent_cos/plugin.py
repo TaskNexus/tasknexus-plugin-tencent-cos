@@ -27,7 +27,7 @@ TENCENT_COS_PERMISSIONS = {
 class TencentCosPlugin(TaskNexusPlugin):
     plugin_id = PLUGIN_ID
     name = "腾讯云 COS"
-    version = "1.0.1"
+    version = "1.0.2"
     description = (
         "腾讯云对象存储（COS）与 CDN 刷新预热管理插件：支持全局与项目独立多账号凭证、"
         "STS 大文件分片直传、预签名分享、文件中心内网直转、工作流原生组件与 MCP 工具。"

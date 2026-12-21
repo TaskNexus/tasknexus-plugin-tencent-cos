@@ -299,7 +299,7 @@ export function aclLabel(value: string): string {
 export const tencentCosApi = {
   listAccounts: (params?: { project_id?: number | string | null; include_disabled?: boolean; scope?: string }) =>
     http
-      .get<CosAccountItem[]>('/tencent-cos/accounts/', {
+      .get<CosAccountItem[]>('/api/tencent-cos/accounts/', {
         params: {
           project_id: params?.project_id ?? undefined,
           include_disabled: params?.include_disabled ? 'true' : undefined,
@@ -309,27 +309,27 @@ export const tencentCosApi = {
       .then((response) => response.data),
 
   createAccount: (payload: CosAccountPayload) =>
-    http.post<CosAccountItem>('/tencent-cos/accounts/', payload).then((response) => response.data),
+    http.post<CosAccountItem>('/api/tencent-cos/accounts/', payload).then((response) => response.data),
 
   updateAccount: (accountId: number, payload: Partial<CosAccountPayload>) =>
-    http.patch<CosAccountItem>(`/tencent-cos/accounts/${accountId}/`, payload).then((response) => response.data),
+    http.patch<CosAccountItem>(`/api/tencent-cos/accounts/${accountId}/`, payload).then((response) => response.data),
 
   deleteAccount: (accountId: number) =>
-    http.delete(`/tencent-cos/accounts/${accountId}/`).then(() => undefined),
+    http.delete(`/api/tencent-cos/accounts/${accountId}/`).then(() => undefined),
 
   testAccount: (accountId: number) =>
     http
-      .post<{ ok: boolean; bucket_count: number; message: string }>(`/tencent-cos/accounts/${accountId}/test/`)
+      .post<{ ok: boolean; bucket_count: number; message: string }>(`/api/tencent-cos/accounts/${accountId}/test/`)
       .then((response) => response.data),
 
   listRemoteBuckets: (accountId: number) =>
     http
-      .get<{ buckets: CosRemoteBucketItem[] }>(`/tencent-cos/accounts/${accountId}/remote-buckets/`)
+      .get<{ buckets: CosRemoteBucketItem[] }>(`/api/tencent-cos/accounts/${accountId}/remote-buckets/`)
       .then((response) => response.data.buckets),
 
   listBuckets: (params?: { project_id?: number | string | null; include_disabled?: boolean; scope?: string }) =>
     http
-      .get<CosBucketItem[]>('/tencent-cos/buckets/', {
+      .get<CosBucketItem[]>('/api/tencent-cos/buckets/', {
         params: {
           project_id: params?.project_id ?? undefined,
           include_disabled: params?.include_disabled ? 'true' : undefined,
@@ -339,31 +339,31 @@ export const tencentCosApi = {
       .then((response) => response.data),
 
   createBucket: (payload: CosBucketPayload) =>
-    http.post<CosBucketItem>('/tencent-cos/buckets/', payload).then((response) => response.data),
+    http.post<CosBucketItem>('/api/tencent-cos/buckets/', payload).then((response) => response.data),
 
   updateBucket: (bucketId: number, payload: Partial<CosBucketPayload>) =>
-    http.patch<CosBucketItem>(`/tencent-cos/buckets/${bucketId}/`, payload).then((response) => response.data),
+    http.patch<CosBucketItem>(`/api/tencent-cos/buckets/${bucketId}/`, payload).then((response) => response.data),
 
   deleteBucket: (bucketId: number) =>
-    http.delete(`/tencent-cos/buckets/${bucketId}/`).then(() => undefined),
+    http.delete(`/api/tencent-cos/buckets/${bucketId}/`).then(() => undefined),
 
   testBucket: (bucketId: number) =>
     http
       .post<{ ok: boolean; bucket_name: string; region: string; cors_ready: boolean; message: string }>(
-        `/tencent-cos/buckets/${bucketId}/test/`,
+        `/api/tencent-cos/buckets/${bucketId}/test/`,
       )
       .then((response) => response.data),
 
   inspectCors: (bucketId: number) =>
     http
-      .get<CosCorsInspection>(`/tencent-cos/buckets/${bucketId}/cors/`, {
+      .get<CosCorsInspection>(`/api/tencent-cos/buckets/${bucketId}/cors/`, {
         params: { origin: typeof window !== 'undefined' ? window.location.origin : '' },
       })
       .then((response) => response.data),
 
   configureCors: (bucketId: number, allowedOrigins: string[]) =>
     http
-      .put<CosCorsInspection>(`/tencent-cos/buckets/${bucketId}/cors/`, { allowed_origins: allowedOrigins })
+      .put<CosCorsInspection>(`/api/tencent-cos/buckets/${bucketId}/cors/`, { allowed_origins: allowedOrigins })
       .then((response) => response.data),
 
   listObjects: (
@@ -371,19 +371,19 @@ export const tencentCosApi = {
     params?: { path?: string; search?: string; continuation_token?: string; max_keys?: number },
   ) =>
     http
-      .get<CosObjectsResponse>(`/tencent-cos/buckets/${bucketId}/objects/`, { params })
+      .get<CosObjectsResponse>(`/api/tencent-cos/buckets/${bucketId}/objects/`, { params })
       .then((response) => response.data),
 
   deleteObjects: (bucketId: number, paths: string[], recursive = false) =>
     http
-      .delete<{ deleted_count: number; deleted_keys: string[] }>(`/tencent-cos/buckets/${bucketId}/objects/`, {
+      .delete<{ deleted_count: number; deleted_keys: string[] }>(`/api/tencent-cos/buckets/${bucketId}/objects/`, {
         data: { paths, recursive },
       })
       .then((response) => response.data),
 
   getObjectMeta: (bucketId: number, path: string) =>
     http
-      .get<CosObjectMeta>(`/tencent-cos/buckets/${bucketId}/objects/meta/`, { params: { path } })
+      .get<CosObjectMeta>(`/api/tencent-cos/buckets/${bucketId}/objects/meta/`, { params: { path } })
       .then((response) => response.data),
 
   updateObjectMeta: (
@@ -399,21 +399,21 @@ export const tencentCosApi = {
       metadata?: Record<string, string>
     },
   ) =>
-    http.patch<CosObjectMeta>(`/tencent-cos/buckets/${bucketId}/objects/meta/`, payload).then((response) => response.data),
+    http.patch<CosObjectMeta>(`/api/tencent-cos/buckets/${bucketId}/objects/meta/`, payload).then((response) => response.data),
 
   listObjectVersions: (bucketId: number, path: string) =>
     http
-      .get<{ path: string; versions: CosObjectVersion[] }>(`/tencent-cos/buckets/${bucketId}/objects/versions/`, {
+      .get<{ path: string; versions: CosObjectVersion[] }>(`/api/tencent-cos/buckets/${bucketId}/objects/versions/`, {
         params: { path },
       })
       .then((response) => response.data.versions),
 
   mkdir: (bucketId: number, path: string) =>
-    http.post(`/tencent-cos/buckets/${bucketId}/objects/mkdir/`, { path }).then((response) => response.data),
+    http.post(`/api/tencent-cos/buckets/${bucketId}/objects/mkdir/`, { path }).then((response) => response.data),
 
   copyOrMove: (bucketId: number, sourcePath: string, targetPath: string, move: boolean) =>
     http
-      .post(`/tencent-cos/buckets/${bucketId}/objects/copy-move/`, {
+      .post(`/api/tencent-cos/buckets/${bucketId}/objects/copy-move/`, {
         source_path: sourcePath,
         target_path: targetPath,
         move,
@@ -423,14 +423,14 @@ export const tencentCosApi = {
   readTextContent: (bucketId: number, path: string) =>
     http
       .get<{ path: string; content: string; public_url: string; cdn_url: string }>(
-        `/tencent-cos/buckets/${bucketId}/objects/content/`,
+        `/api/tencent-cos/buckets/${bucketId}/objects/content/`,
         { params: { path } },
       )
       .then((response) => response.data),
 
   writeTextContent: (bucketId: number, path: string, content: string, contentType = '') =>
     http
-      .put(`/tencent-cos/buckets/${bucketId}/objects/content/`, {
+      .put(`/api/tencent-cos/buckets/${bucketId}/objects/content/`, {
         path,
         content,
         content_type: contentType,
@@ -461,7 +461,7 @@ export const tencentCosApi = {
     if (options.contentType) formData.append('content_type', options.contentType)
     if (options.autoPurgeCdn) formData.append('auto_purge_cdn', 'true')
     return http
-      .post(`/tencent-cos/buckets/${bucketId}/objects/upload/`, formData, {
+      .post(`/api/tencent-cos/buckets/${bucketId}/objects/upload/`, formData, {
         headers: { 'Content-Type': 'multipart/form-data' },
         onUploadProgress: (event) => {
           if (onProgress && event.total) {
@@ -474,7 +474,7 @@ export const tencentCosApi = {
 
   fetchObjectBlob: (bucketId: number, path: string) =>
     http
-      .get<Blob>(`/tencent-cos/buckets/${bucketId}/objects/download/`, {
+      .get<Blob>(`/api/tencent-cos/buckets/${bucketId}/objects/download/`, {
         params: { path },
         responseType: 'blob',
       })
@@ -485,7 +485,7 @@ export const tencentCosApi = {
     payload: { path: string; method?: 'GET' | 'PUT'; expires_seconds?: number; download_filename?: string },
   ) =>
     http
-      .post<CosPresignResult>(`/tencent-cos/buckets/${bucketId}/objects/presign/`, payload)
+      .post<CosPresignResult>(`/api/tencent-cos/buckets/${bucketId}/objects/presign/`, payload)
       .then((response) => response.data),
 
   issueStsCredentials: (
@@ -493,7 +493,7 @@ export const tencentCosApi = {
     payload: { prefix: string; actions?: string[]; duration_seconds?: number },
   ) =>
     http
-      .post<CosStsCredentials>(`/tencent-cos/buckets/${bucketId}/sts-credentials/`, payload)
+      .post<CosStsCredentials>(`/api/tencent-cos/buckets/${bucketId}/sts-credentials/`, payload)
       .then((response) => response.data),
 
   notifyUploadComplete: (
@@ -501,7 +501,7 @@ export const tencentCosApi = {
     payload: { path: string; size_bytes: number; etag: string; auto_purge_cdn?: boolean },
   ) =>
     http
-      .post(`/tencent-cos/buckets/${bucketId}/upload-complete/`, payload)
+      .post(`/api/tencent-cos/buckets/${bucketId}/upload-complete/`, payload)
       .then((response) => response.data),
 
   refreshCdn: (
@@ -509,7 +509,7 @@ export const tencentCosApi = {
     payload: { mode: 'url' | 'path' | 'push'; targets: string[]; flush_type?: 'flush' | 'delete' },
   ) =>
     http
-      .post<CosCdnRefreshResult>(`/tencent-cos/buckets/${bucketId}/cdn-refresh/`, payload)
+      .post<CosCdnRefreshResult>(`/api/tencent-cos/buckets/${bucketId}/cdn-refresh/`, payload)
       .then((response) => response.data),
 
   importFromFileCenter: (
@@ -527,24 +527,24 @@ export const tencentCosApi = {
     },
   ) =>
     http
-      .post<CosTransferJob>(`/tencent-cos/buckets/${bucketId}/import-from-file-center/`, payload)
+      .post<CosTransferJob>(`/api/tencent-cos/buckets/${bucketId}/import-from-file-center/`, payload)
       .then((response) => response.data),
 
   listFileCenterSources: () =>
     http
-      .get<{ available: boolean; sources: FileCenterSourceSummary[] }>('/tencent-cos/file-center-sources/')
+      .get<{ available: boolean; sources: FileCenterSourceSummary[] }>('/api/tencent-cos/file-center-sources/')
       .then((response) => response.data),
 
   listJobs: (bucketId?: number | null) =>
     http
-      .get<CosTransferJob[]>('/tencent-cos/jobs/', {
+      .get<CosTransferJob[]>('/api/tencent-cos/jobs/', {
         params: { bucket_id: bucketId ?? undefined },
       })
       .then((response) => response.data),
 
   listAuditLogs: (bucketId?: number | null, action?: string) =>
     http
-      .get<CosAuditLogItem[]>('/tencent-cos/audit-logs/', {
+      .get<CosAuditLogItem[]>('/api/tencent-cos/audit-logs/', {
         params: {
           bucket_id: bucketId ?? undefined,
           action: action || undefined,
