@@ -1,19 +1,28 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useMemo, useState } from 'react'
+import { useTranslation } from 'react-i18next'
 import {
   Badge,
   Button,
   Dialog,
+  Drawer,
   EmptyState,
   Field,
   Input,
-  Loading,
   MultiSelect,
   Panel,
+  ResourceToolbar,
+  SaveBar,
+  SecretField,
   SegmentedControl,
   Select,
+  SettingsQueryGuard,
+  SettingsSection,
+  SettingSwitch,
   StatusDot,
-  Switch,
+  Tabs,
+  Tooltip,
+  cn,
   confirm,
   errorMessage,
   pluginKeys,
@@ -21,6 +30,7 @@ import {
   toast,
   type PluginGeneralSettingsSectionProps,
   type PluginProjectSettingsSectionProps,
+  type TabItem,
 } from '@tasknexus/plugin-sdk'
 import {
   STORAGE_CLASS_OPTIONS,
@@ -32,15 +42,59 @@ import {
   type CosStorageClass,
 } from '@/service/tencent-cos'
 
-const REGION_OPTIONS = [
-  { value: 'ap-guangzhou', label: '华南地区（广州） ap-guangzhou' },
-  { value: 'ap-shanghai', label: '华东地区（上海） ap-shanghai' },
-  { value: 'ap-beijing', label: '华北地区（北京） ap-beijing' },
-  { value: 'ap-chengdu', label: '西南地区（成都） ap-chengdu' },
-  { value: 'ap-nanjing', label: '华东地区（南京） ap-nanjing' },
-  { value: 'ap-hongkong', label: '中国香港 ap-hongkong' },
-  { value: 'ap-singapore', label: '新加坡 ap-singapore' },
-]
+const REGION_CODES = [
+  'ap-guangzhou',
+  'ap-shanghai',
+  'ap-beijing',
+  'ap-chengdu',
+  'ap-nanjing',
+  'ap-hongkong',
+  'ap-singapore',
+] as const
+
+type CosSettingsTab = 'binding' | 'buckets' | 'accounts'
+type ScopeFilter = 'all' | 'global' | 'project'
+
+type BindingState = {
+  defaultBucketId: string
+  defaultPrefix: string
+  allowedGlobalIds: string[]
+  defaultCdnRefresh: boolean
+}
+
+type AccountFormErrors = {
+  name?: string
+  slug?: string
+  secretId?: string
+  secretKey?: string
+}
+
+type BucketFormErrors = {
+  accountId?: string
+  region?: string
+  name?: string
+  slug?: string
+  cosName?: string
+}
+
+const DEFAULT_BINDING: BindingState = {
+  defaultBucketId: '',
+  defaultPrefix: '',
+  allowedGlobalIds: [],
+  defaultCdnRefresh: true,
+}
+
+function areBindingsEqual(left: BindingState, right: BindingState): boolean {
+  if (
+    left.defaultBucketId !== right.defaultBucketId ||
+    left.defaultPrefix !== right.defaultPrefix ||
+    left.defaultCdnRefresh !== right.defaultCdnRefresh ||
+    left.allowedGlobalIds.length !== right.allowedGlobalIds.length
+  ) {
+    return false
+  }
+  return left.allowedGlobalIds.every((item, index) => item === right.allowedGlobalIds[index])
+}
 
 type CosSettingsWorkspaceProps = {
   projectId?: number | null
@@ -48,11 +102,17 @@ type CosSettingsWorkspaceProps = {
 }
 
 function CosSettingsWorkspace({ projectId = null, onDirtyChange }: CosSettingsWorkspaceProps) {
+  const { t } = useTranslation('tencentCosSettings')
   const queryClient = useQueryClient()
   const isProjectMode = Boolean(projectId)
 
-  const [scopeFilter, setScopeFilter] = useState<'all' | 'global' | 'project'>('all')
-  const [accountDialogOpen, setAccountDialogOpen] = useState(false)
+  const [activeTab, setActiveTab] = useState<CosSettingsTab>(isProjectMode ? 'binding' : 'accounts')
+  const [accountSearch, setAccountSearch] = useState('')
+  const [accountScopeFilter, setAccountScopeFilter] = useState<ScopeFilter>('all')
+  const [bucketSearch, setBucketSearch] = useState('')
+  const [bucketScopeFilter, setBucketScopeFilter] = useState<ScopeFilter>('all')
+
+  const [accountDrawerOpen, setAccountDrawerOpen] = useState(false)
   const [editingAccount, setEditingAccount] = useState<CosAccountItem | null>(null)
   const [accountName, setAccountName] = useState('')
   const [accountSlug, setAccountSlug] = useState('')
@@ -62,8 +122,9 @@ function CosSettingsWorkspace({ projectId = null, onDirtyChange }: CosSettingsWo
   const [accountRegion, setAccountRegion] = useState('ap-guangzhou')
   const [accountStsEndpoint, setAccountStsEndpoint] = useState('')
   const [accountDescription, setAccountDescription] = useState('')
+  const [accountErrors, setAccountErrors] = useState<AccountFormErrors>({})
 
-  const [bucketDialogOpen, setBucketDialogOpen] = useState(false)
+  const [bucketDrawerOpen, setBucketDrawerOpen] = useState(false)
   const [editingBucket, setEditingBucket] = useState<CosBucketItem | null>(null)
   const [bucketAccountId, setBucketAccountId] = useState('')
   const [bucketNameLabel, setBucketNameLabel] = useState('')
@@ -82,18 +143,25 @@ function CosSettingsWorkspace({ projectId = null, onDirtyChange }: CosSettingsWo
   const [bucketAllowDelete, setBucketAllowDelete] = useState(true)
   const [bucketEnableSts, setBucketEnableSts] = useState(true)
   const [bucketIsDefault, setBucketIsDefault] = useState(false)
+  const [bucketErrors, setBucketErrors] = useState<BucketFormErrors>({})
+
+  const [testingAccountId, setTestingAccountId] = useState<number | null>(null)
+  const [fetchingBucketsAccountId, setFetchingBucketsAccountId] = useState<number | null>(null)
+  const [deletingAccountId, setDeletingAccountId] = useState<number | null>(null)
+  const [testingBucketId, setTestingBucketId] = useState<number | null>(null)
+  const [configuringCorsBucketId, setConfiguringCorsBucketId] = useState<number | null>(null)
+  const [deletingBucketId, setDeletingBucketId] = useState<number | null>(null)
 
   const [syncDialogAccountId, setSyncDialogAccountId] = useState<number | null>(null)
   const [remoteBuckets, setRemoteBuckets] = useState<CosRemoteBucketItem[]>([])
 
-  const [defaultBucketId, setDefaultBucketId] = useState('')
-  const [defaultPrefix, setDefaultPrefix] = useState('')
-  const [allowedGlobalIds, setAllowedGlobalIds] = useState<string[]>([])
-  const [defaultCdnRefresh, setDefaultCdnRefresh] = useState(true)
-  const [bindingDirty, setBindingDirty] = useState(false)
+  const [binding, setBinding] = useState<BindingState>(DEFAULT_BINDING)
+  const [savedBinding, setSavedBinding] = useState<BindingState>(DEFAULT_BINDING)
+  const bindingDirty = isProjectMode && !areBindingsEqual(binding, savedBinding)
 
   useEffect(() => {
     onDirtyChange(bindingDirty)
+    return () => onDirtyChange(false)
   }, [bindingDirty, onDirtyChange])
 
   const accountsQuery = useQuery({
@@ -114,36 +182,145 @@ function CosSettingsWorkspace({ projectId = null, onDirtyChange }: CosSettingsWo
 
   useEffect(() => {
     if (!projectBindingQuery.data?.config) return
-    const cfg = projectBindingQuery.data.config as Record<string, unknown>
-    setDefaultBucketId(cfg.default_bucket_id ? String(cfg.default_bucket_id) : '')
-    setDefaultPrefix(String(cfg.default_prefix || ''))
-    const allowed = Array.isArray(cfg.allowed_global_bucket_ids)
-      ? cfg.allowed_global_bucket_ids.map((item) => String(item))
-      : []
-    setAllowedGlobalIds(allowed)
-    setDefaultCdnRefresh(cfg.default_cdn_refresh_enabled !== false)
-    setBindingDirty(false)
+    const config = projectBindingQuery.data.config as Record<string, unknown>
+    const loaded: BindingState = {
+      defaultBucketId: config.default_bucket_id ? String(config.default_bucket_id) : '',
+      defaultPrefix: String(config.default_prefix || ''),
+      allowedGlobalIds: Array.isArray(config.allowed_global_bucket_ids)
+        ? config.allowed_global_bucket_ids.map((item) => String(item))
+        : [],
+      defaultCdnRefresh: config.default_cdn_refresh_enabled !== false,
+    }
+    setBinding(loaded)
+    setSavedBinding(loaded)
   }, [projectBindingQuery.data])
 
   const accounts = accountsQuery.data ?? []
   const buckets = bucketsQuery.data ?? []
+
+  const regionOptions = useMemo(
+    () => REGION_CODES.map((code) => ({ value: code, label: t(`regions.${code}`) })),
+    [t],
+  )
+
+  const scopeFilterOptions = useMemo(
+    () => [
+      { value: 'all', label: t('scopes.all') },
+      { value: 'global', label: t('scopes.global') },
+      { value: 'project', label: t('scopes.project') },
+    ],
+    [t],
+  )
+
+  const storageClassOptions = useMemo(
+    () =>
+      STORAGE_CLASS_OPTIONS.map((option) => ({
+        value: option.value,
+        label: t(`buckets.storageClasses.${option.value || 'default'}`),
+      })),
+    [t],
+  )
+
   const selectableAccounts = useMemo(
     () => accounts.filter((item) => (isProjectMode ? true : item.scope === 'global')),
     [accounts, isProjectMode],
   )
 
+  const filteredAccounts = useMemo(() => {
+    const keyword = accountSearch.trim().toLowerCase()
+    return accounts.filter((item) => {
+      if (isProjectMode && accountScopeFilter !== 'all' && item.scope !== accountScopeFilter) {
+        return false
+      }
+      if (!keyword) return true
+      return [
+        item.name,
+        item.slug,
+        item.app_id,
+        item.secret_id_masked,
+        item.default_region,
+        item.project_name,
+      ]
+        .join(' ')
+        .toLowerCase()
+        .includes(keyword)
+    })
+  }, [accounts, isProjectMode, accountScopeFilter, accountSearch])
+
   const filteredBuckets = useMemo(() => {
-    if (scopeFilter === 'all') return buckets
-    return buckets.filter((item) => item.scope === scopeFilter)
-  }, [buckets, scopeFilter])
+    const keyword = bucketSearch.trim().toLowerCase()
+    return buckets.filter((item) => {
+      if (isProjectMode && bucketScopeFilter !== 'all' && item.scope !== bucketScopeFilter) {
+        return false
+      }
+      if (!keyword) return true
+      return [
+        item.name,
+        item.slug,
+        item.bucket_name,
+        item.region,
+        item.root_prefix,
+        item.cdn_domain,
+      ]
+        .join(' ')
+        .toLowerCase()
+        .includes(keyword)
+    })
+  }, [buckets, isProjectMode, bucketScopeFilter, bucketSearch])
 
   const globalBuckets = useMemo(() => buckets.filter((item) => item.scope === 'global'), [buckets])
+
+  const tabItems = useMemo<TabItem<CosSettingsTab>[]>(() => {
+    const accountsTab: TabItem<CosSettingsTab> = {
+      value: 'accounts',
+      label: t('tabs.accounts'),
+      icon: 'icon-[ri--key-2-line]',
+      badge: (
+        <Badge tone="gray" size="small" className="tabular-nums">
+          {accounts.length}
+        </Badge>
+      ),
+    }
+    const bucketsTab: TabItem<CosSettingsTab> = {
+      value: 'buckets',
+      label: t('tabs.buckets'),
+      icon: 'icon-[ri--database-2-line]',
+      badge: (
+        <Badge tone="gray" size="small" className="tabular-nums">
+          {buckets.length}
+        </Badge>
+      ),
+    }
+    if (!isProjectMode) {
+      return [accountsTab, bucketsTab]
+    }
+    const bindingTab: TabItem<CosSettingsTab> = {
+      value: 'binding',
+      label: t('tabs.binding'),
+      icon: 'icon-[ri--settings-3-line]',
+      badge: bindingDirty ? (
+        <Badge tone="orange" size="small">
+          {t('binding.unsavedBadge')}
+        </Badge>
+      ) : undefined,
+    }
+    return [bindingTab, bucketsTab, accountsTab]
+  }, [isProjectMode, t, accounts.length, buckets.length, bindingDirty])
 
   const refreshAll = () => {
     void queryClient.invalidateQueries({ queryKey: tencentCosKeys.all })
   }
 
-  const openAccountDialog = (account?: CosAccountItem) => {
+  const retryQueries = () => {
+    void accountsQuery.refetch()
+    void bucketsQuery.refetch()
+    if (isProjectMode) {
+      void projectBindingQuery.refetch()
+    }
+  }
+
+  const openAccountDrawer = (account?: CosAccountItem) => {
+    setAccountErrors({})
     if (account) {
       setEditingAccount(account)
       setAccountName(account.name)
@@ -165,7 +342,7 @@ function CosSettingsWorkspace({ projectId = null, onDirtyChange }: CosSettingsWo
       setAccountStsEndpoint('')
       setAccountDescription('')
     }
-    setAccountDialogOpen(true)
+    setAccountDrawerOpen(true)
   }
 
   const saveAccountMutation = useMutation({
@@ -187,29 +364,48 @@ function CosSettingsWorkspace({ projectId = null, onDirtyChange }: CosSettingsWo
       return tencentCosApi.createAccount(payload)
     },
     onSuccess: () => {
-      toast.success(editingAccount ? '腾讯云账号配置已更新' : '腾讯云账号已添加')
-      setAccountDialogOpen(false)
+      toast.success(editingAccount ? t('accounts.updateSuccess') : t('accounts.createSuccess'))
+      setAccountDrawerOpen(false)
       refreshAll()
     },
-    onError: (error) => toast.error(errorMessage(error, '保存腾讯云账号失败')),
+    onError: (error) => toast.error(errorMessage(error, t('accounts.saveFailed'))),
   })
+
+  const handleSaveAccount = () => {
+    const errors: AccountFormErrors = {}
+    if (!accountName.trim()) errors.name = t('accounts.nameRequired')
+    if (!accountSlug.trim()) errors.slug = t('accounts.slugRequired')
+    if (!accountSecretId.trim()) errors.secretId = t('accounts.secretIdRequired')
+    if (!editingAccount && !accountSecretKey.trim()) errors.secretKey = t('accounts.secretKeyRequired')
+    setAccountErrors(errors)
+    if (Object.keys(errors).length > 0) return
+    saveAccountMutation.mutate()
+  }
 
   const testAccountMutation = useMutation({
     mutationFn: (accountId: number) => tencentCosApi.testAccount(accountId),
+    onMutate: (accountId) => setTestingAccountId(accountId),
     onSuccess: (result) => toast.success(result.message),
-    onError: (error) => toast.error(errorMessage(error, '连通性测试失败')),
+    onError: (error) => toast.error(errorMessage(error, t('accounts.testFailed'))),
+    onSettled: () => setTestingAccountId(null),
   })
 
   const deleteAccountMutation = useMutation({
     mutationFn: (accountId: number) => tencentCosApi.deleteAccount(accountId),
+    onMutate: (accountId) => setDeletingAccountId(accountId),
     onSuccess: () => {
-      toast.success('已删除腾讯云账号')
+      toast.success(t('accounts.deleteSuccess'))
       refreshAll()
     },
-    onError: (error) => toast.error(errorMessage(error, '删除腾讯云账号失败')),
+    onError: (error) => toast.error(errorMessage(error, t('accounts.deleteFailed'))),
+    onSettled: () => setDeletingAccountId(null),
   })
 
-  const openBucketDialog = (bucket?: CosBucketItem, preset?: { accountId: number; bucketName: string; region: string }) => {
+  const openBucketDrawer = (
+    bucket?: CosBucketItem,
+    preset?: { accountId: number; bucketName: string; region: string },
+  ) => {
+    setBucketErrors({})
     if (bucket) {
       setEditingBucket(bucket)
       setBucketAccountId(String(bucket.account))
@@ -235,7 +431,9 @@ function CosSettingsWorkspace({ projectId = null, onDirtyChange }: CosSettingsWo
         preset ? String(preset.accountId) : selectableAccounts[0] ? String(selectableAccounts[0].id) : '',
       )
       setBucketNameLabel(preset ? preset.bucketName : '')
-      setBucketSlug(preset ? preset.bucketName.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 48) : '')
+      setBucketSlug(
+        preset ? preset.bucketName.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 48) : '',
+      )
       setBucketCosName(preset ? preset.bucketName : '')
       setBucketRegion(preset ? preset.region : 'ap-guangzhou')
       setBucketEndpointMode('public')
@@ -251,7 +449,7 @@ function CosSettingsWorkspace({ projectId = null, onDirtyChange }: CosSettingsWo
       setBucketEnableSts(true)
       setBucketIsDefault(buckets.length === 0)
     }
-    setBucketDialogOpen(true)
+    setBucketDrawerOpen(true)
   }
 
   const saveBucketMutation = useMutation({
@@ -282,631 +480,963 @@ function CosSettingsWorkspace({ projectId = null, onDirtyChange }: CosSettingsWo
       return tencentCosApi.createBucket(payload)
     },
     onSuccess: () => {
-      toast.success(editingBucket ? '存储桶配置已更新' : '存储桶已接入')
-      setBucketDialogOpen(false)
+      toast.success(editingBucket ? t('buckets.updateSuccess') : t('buckets.createSuccess'))
+      setBucketDrawerOpen(false)
       refreshAll()
     },
-    onError: (error) => toast.error(errorMessage(error, '保存存储桶配置失败')),
+    onError: (error) => toast.error(errorMessage(error, t('buckets.saveFailed'))),
   })
+
+  const handleSaveBucket = () => {
+    const errors: BucketFormErrors = {}
+    if (!bucketAccountId) errors.accountId = t('buckets.accountRequired')
+    if (!bucketRegion) errors.region = t('buckets.regionRequired')
+    if (!bucketNameLabel.trim()) errors.name = t('buckets.nameRequired')
+    if (!bucketSlug.trim()) errors.slug = t('buckets.slugRequired')
+    if (!bucketCosName.trim()) errors.cosName = t('buckets.cosNameRequired')
+    setBucketErrors(errors)
+    if (Object.keys(errors).length > 0) return
+    saveBucketMutation.mutate()
+  }
 
   const testBucketMutation = useMutation({
     mutationFn: (bucketId: number) => tencentCosApi.testBucket(bucketId),
+    onMutate: (bucketId) => setTestingBucketId(bucketId),
     onSuccess: (result) => {
       const corsSuffix =
         result.cors_ready === true
-          ? '（CORS 已就绪）'
+          ? t('buckets.corsReadySuffix')
           : result.cors_ready === false
-            ? '（建议点击「一键 CORS」配置跨域）'
-            : '（无 CORS 查询权限，若前端直传跨域失败请使用服务端中转上传）'
+            ? t('buckets.corsMissingSuffix')
+            : t('buckets.corsUnknownSuffix')
       toast.success(`${result.message}${corsSuffix}`)
     },
-    onError: (error) => toast.error(errorMessage(error, '存储桶连通测试失败')),
+    onError: (error) => toast.error(errorMessage(error, t('buckets.testFailed'))),
+    onSettled: () => setTestingBucketId(null),
   })
 
   const configureCorsMutation = useMutation({
     mutationFn: (bucketId: number) =>
       tencentCosApi.configureCors(bucketId, [window.location.origin, '*']),
-    onSuccess: () => toast.success('已自动写入支持浏览器 STS 直传的 CORS 规则'),
-    onError: (error) => toast.error(errorMessage(error, '配置 CORS 失败')),
+    onMutate: (bucketId) => setConfiguringCorsBucketId(bucketId),
+    onSuccess: () => toast.success(t('buckets.configureCorsSuccess')),
+    onError: (error) => toast.error(errorMessage(error, t('buckets.configureCorsFailed'))),
+    onSettled: () => setConfiguringCorsBucketId(null),
   })
 
   const deleteBucketMutation = useMutation({
     mutationFn: (bucketId: number) => tencentCosApi.deleteBucket(bucketId),
+    onMutate: (bucketId) => setDeletingBucketId(bucketId),
     onSuccess: () => {
-      toast.success('已移除存储桶配置')
+      toast.success(t('buckets.deleteSuccess'))
       refreshAll()
     },
-    onError: (error) => toast.error(errorMessage(error, '删除存储桶失败')),
+    onError: (error) => toast.error(errorMessage(error, t('buckets.deleteFailed'))),
+    onSettled: () => setDeletingBucketId(null),
   })
 
   const syncRemoteMutation = useMutation({
     mutationFn: (accountId: number) => tencentCosApi.listRemoteBuckets(accountId),
+    onMutate: (accountId) => setFetchingBucketsAccountId(accountId),
     onSuccess: (items, accountId) => {
       setRemoteBuckets(items)
       setSyncDialogAccountId(accountId)
     },
     onError: (error, accountId) => {
-      const message = errorMessage(error, '拉取云端存储桶列表失败')
+      const message = errorMessage(error, t('accounts.fetchRemoteFailed'))
       if (message.includes('AccessDenied')) {
-        toast.warning('当前子账号无全局列举存储桶权限，已为你打开手动接入表单，请填写存储桶名称与授权根前缀。')
-        openBucketDialog(undefined, { accountId, bucketName: '', region: 'ap-guangzhou' })
+        toast.warning(t('accounts.fetchRemoteAccessDenied'))
+        openBucketDrawer(undefined, { accountId, bucketName: '', region: 'ap-guangzhou' })
         return
       }
       toast.error(message)
     },
+    onSettled: () => setFetchingBucketsAccountId(null),
   })
 
   const saveBindingMutation = useMutation({
     mutationFn: () =>
       pluginsApi.updateProjectConfig(projectId!, 'tencent_cos', {
-        default_bucket_id: defaultBucketId ? Number(defaultBucketId) : null,
-        default_prefix: defaultPrefix.trim(),
-        allowed_global_bucket_ids: allowedGlobalIds.map((item) => Number(item)),
-        default_cdn_refresh_enabled: defaultCdnRefresh,
+        default_bucket_id: binding.defaultBucketId ? Number(binding.defaultBucketId) : null,
+        default_prefix: binding.defaultPrefix.trim(),
+        allowed_global_bucket_ids: binding.allowedGlobalIds.map((item) => Number(item)),
+        default_cdn_refresh_enabled: binding.defaultCdnRefresh,
       }),
     onSuccess: () => {
-      toast.success('项目默认 COS 绑定策略已保存')
-      setBindingDirty(false)
+      const committed: BindingState = {
+        ...binding,
+        defaultPrefix: binding.defaultPrefix.trim(),
+      }
+      setBinding(committed)
+      setSavedBinding(committed)
+      toast.success(t('binding.saveSuccess'))
       void queryClient.invalidateQueries({ queryKey: pluginKeys.projectConfig(projectId!, 'tencent_cos') })
     },
-    onError: (error) => toast.error(errorMessage(error, '保存项目绑定策略失败')),
+    onError: (error) => toast.error(errorMessage(error, t('binding.saveFailed'))),
   })
 
-  if (accountsQuery.isLoading || bucketsQuery.isLoading) {
-    return <Loading label="加载腾讯云 COS 配置..." />
-  }
+  const isLoading =
+    accountsQuery.isLoading ||
+    bucketsQuery.isLoading ||
+    (isProjectMode && projectBindingQuery.isLoading)
+  const isError =
+    accountsQuery.isError ||
+    bucketsQuery.isError ||
+    (isProjectMode && projectBindingQuery.isError)
+  const queryError = accountsQuery.error ?? bucketsQuery.error ?? projectBindingQuery.error
 
   return (
-    <div className="space-y-6">
-      <div className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
+    <SettingsQueryGuard
+      isLoading={isLoading}
+      isError={isError}
+      error={queryError}
+      errorTitle={t('loadFailedTitle')}
+      onRetry={retryQueries}
+    >
+      <div className="space-y-5">
+        <Tabs value={activeTab} onChange={setActiveTab} items={tabItems} />
+
+        {isProjectMode && activeTab === 'binding' && (
           <div>
-            <div className="text-sm font-semibold text-text-primary">腾讯云账号凭证</div>
-            <div className="text-xs text-text-tertiary">
-              {isProjectMode
-                ? '项目专属账号与平台全局账号完全隔离，SecretKey 加密落库且仅本项目可用'
-                : '管理平台共享腾讯云主账号或 CAM 子账号凭证，供各项目按白名单复用'}
-            </div>
+            <SettingsSection
+              icon="icon-[ri--settings-3-line]"
+              iconTone="accent"
+              title={t('binding.title')}
+              description={t('binding.description')}
+            >
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <Field label={t('binding.defaultBucketLabel')}>
+                  <Select
+                    value={binding.defaultBucketId}
+                    onChange={(value) =>
+                      setBinding((previous) => ({ ...previous, defaultBucketId: value }))
+                    }
+                    options={[
+                      { value: '', label: t('binding.defaultBucketAuto') },
+                      ...buckets.map((item) => ({
+                        value: String(item.id),
+                        label: t('binding.defaultBucketOption', {
+                          bucketName: item.bucket_name,
+                          scope:
+                            item.scope === 'project'
+                              ? t('scopes.projectShort')
+                              : t('scopes.globalTag'),
+                        }),
+                      })),
+                    ]}
+                  />
+                </Field>
+                <Field label={t('binding.defaultPrefixLabel')}>
+                  <Input
+                    value={binding.defaultPrefix}
+                    placeholder={t('binding.defaultPrefixPlaceholder')}
+                    onChange={(event) =>
+                      setBinding((previous) => ({ ...previous, defaultPrefix: event.target.value }))
+                    }
+                  />
+                </Field>
+              </div>
+              <Field
+                label={t('binding.allowedGlobalLabel')}
+                hint={t('binding.allowedGlobalHint')}
+              >
+                <MultiSelect
+                  value={binding.allowedGlobalIds}
+                  onChange={(values) =>
+                    setBinding((previous) => ({ ...previous, allowedGlobalIds: values }))
+                  }
+                  options={globalBuckets.map((item) => ({
+                    value: String(item.id),
+                    label: t('binding.allowedGlobalOption', {
+                      bucketName: item.bucket_name,
+                      name: item.name,
+                    }),
+                  }))}
+                  placeholder={t('binding.allowedGlobalPlaceholder')}
+                />
+              </Field>
+              <SettingSwitch
+                title={t('binding.defaultCdnRefreshTitle')}
+                description={t('binding.defaultCdnRefreshDescription')}
+                checked={binding.defaultCdnRefresh}
+                onChange={(checked) =>
+                  setBinding((previous) => ({ ...previous, defaultCdnRefresh: checked }))
+                }
+              />
+            </SettingsSection>
+            <SaveBar
+              dirty={bindingDirty}
+              loading={saveBindingMutation.isPending}
+              label={t('binding.save')}
+              resetLabel={t('actions.reset')}
+              disableWhenClean
+              onSave={() => saveBindingMutation.mutate()}
+              onReset={() => setBinding(savedBinding)}
+            />
           </div>
-          <Button variant="secondary" size="small" onClick={() => openAccountDialog()}>
-            <span className="icon-[ri--add-line] mr-1" />
-            {isProjectMode ? '添加项目独立账号' : '添加全局腾讯云账号'}
-          </Button>
-        </div>
+        )}
 
-        <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-          {accounts.map((account) => {
-            const canEditAccount = isProjectMode ? account.scope === 'project' : account.scope === 'global'
-            return (
-              <Panel key={account.id} className="flex flex-col justify-between gap-3 p-4">
-                <div className="space-y-2">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="truncate text-sm font-semibold text-text-primary">{account.name}</div>
-                      <div className="mt-1 flex flex-wrap gap-1.5">
-                        <Badge tone={account.scope === 'project' ? 'blue' : 'gray'}>
-                          {account.scope === 'project'
-                            ? `项目专属${account.project_name ? ` · ${account.project_name}` : ''}`
-                            : '全局共享'}
-                        </Badge>
-                        <Badge tone="gray">{account.default_region}</Badge>
-                      </div>
-                    </div>
-                  </div>
-                  <div className="grid grid-cols-2 gap-2 text-xs">
-                    <div>
-                      <div className="text-text-tertiary">SecretId</div>
-                      <div className="mt-0.5 truncate text-text-secondary">{account.secret_id_masked}</div>
-                    </div>
-                    <div>
-                      <div className="text-text-tertiary">AppID</div>
-                      <div className="mt-0.5 tabular-nums text-text-secondary">{account.app_id || '—'}</div>
-                    </div>
-                  </div>
-                </div>
-                <div className="flex items-center justify-between border-t border-divider-subtle pt-2.5 text-xs">
-                  <span className="inline-flex items-center gap-1.5 text-text-success">
-                    <StatusDot tone={account.has_secret_key ? 'success' : 'warning'} />
-                    {account.has_secret_key ? '已加密托管' : '未配置密钥'}
-                  </span>
-                  <div className="flex items-center gap-1">
-                    {canEditAccount && (
-                      <Button
-                        variant="ghost"
-                        size="small"
-                        onClick={() => syncRemoteMutation.mutate(account.id)}
-                      >
-                        拉取桶
-                      </Button>
-                    )}
-                    <Button
-                      variant="ghost"
-                      size="small"
-                      onClick={() => testAccountMutation.mutate(account.id)}
-                    >
-                      测试
+        {activeTab === 'accounts' && (
+          <div className="space-y-4">
+            <ResourceToolbar
+              search={accountSearch}
+              onSearchChange={setAccountSearch}
+              searchPlaceholder={t('accounts.searchPlaceholder')}
+              filters={
+                isProjectMode ? (
+                  <SegmentedControl
+                    value={accountScopeFilter}
+                    size="small"
+                    onChange={(value) => setAccountScopeFilter(value as ScopeFilter)}
+                    options={scopeFilterOptions}
+                  />
+                ) : undefined
+              }
+              summary={t('accounts.countSummary', { count: filteredAccounts.length })}
+              actions={
+                <Button variant="primary" size="small" onClick={() => openAccountDrawer()}>
+                  <span className="icon-[ri--add-line] size-3.5" />
+                  {isProjectMode ? t('accounts.addProject') : t('accounts.addGlobal')}
+                </Button>
+              }
+            />
+
+            {accounts.length === 0 ? (
+              <Panel className="p-8">
+                <EmptyState
+                  icon="icon-[ri--key-2-line]"
+                  title={t('accounts.emptyTitle')}
+                  description={
+                    isProjectMode
+                      ? t('accounts.emptyDescriptionProject')
+                      : t('accounts.emptyDescriptionGlobal')
+                  }
+                  action={
+                    <Button variant="primary" size="small" onClick={() => openAccountDrawer()}>
+                      <span className="icon-[ri--add-line] size-3.5" />
+                      {isProjectMode ? t('accounts.addProject') : t('accounts.addGlobal')}
                     </Button>
-                    {canEditAccount && (
-                      <>
-                        <Button variant="ghost" size="small" onClick={() => openAccountDialog(account)}>
-                          编辑
-                        </Button>
-                        <Button
-                          variant="ghost" tone="destructive"
-                          size="small"
-                          onClick={async () => {
-                            const ok = await confirm({
-                              title: `确认删除账号「${account.name}」？`,
-                              description: '删除前请确保该账号下无关联存储桶。',
-                              destructive: true,
-                            })
-                            if (ok) deleteAccountMutation.mutate(account.id)
-                          }}
-                        >
-                          删除
-                        </Button>
-                      </>
-                    )}
-                  </div>
-                </div>
+                  }
+                />
               </Panel>
-            )
-          })}
-        </div>
-      </div>
-
-      <Panel className="overflow-hidden">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-divider-regular px-4 py-3">
-          <div className="flex items-center gap-3">
-            <span className="text-sm font-semibold text-text-primary">存储桶管理（{buckets.length}）</span>
-            <SegmentedControl
-              value={scopeFilter}
-              onChange={(value) => setScopeFilter(value as 'all' | 'global' | 'project')}
-              options={[
-                { value: 'all', label: '全部' },
-                { value: 'global', label: '平台共享' },
-                { value: 'project', label: '项目专属' },
-              ]}
-            />
-          </div>
-          <Button
-            variant="primary"
-            size="small"
-            disabled={selectableAccounts.length === 0}
-            title={
-              selectableAccounts.length === 0
-                ? isProjectMode
-                  ? '请先添加腾讯云账号'
-                  : '全局存储桶需绑定全局腾讯云账号；若要使用项目专属账号，请前往对应项目设置'
-                : undefined
-            }
-            onClick={() => openBucketDialog()}
-          >
-            <span className="icon-[ri--add-line] mr-1" />
-            新增存储桶
-          </Button>
-        </div>
-
-        {filteredBuckets.length === 0 ? (
-          <div className="p-8">
-            <EmptyState
-              icon="icon-[ri--database-2-line]"
-              title="暂无存储桶配置"
-              description="请先添加腾讯云账号凭证，再点击「新增存储桶」或从账号卡片「拉取桶」一键接入。"
-            />
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-divider-regular bg-background-section text-text-tertiary">
-                <tr>
-                  <th className="px-4 py-2.5 font-medium">存储桶 / 归属</th>
-                  <th className="whitespace-nowrap px-3 py-2.5 font-medium">地域</th>
-                  <th className="whitespace-nowrap px-3 py-2.5 font-medium">根前缀</th>
-                  <th className="px-3 py-2.5 font-medium">CDN 加速域名</th>
-                  <th className="whitespace-nowrap px-3 py-2.5 font-medium">权限与直传</th>
-                  <th className="whitespace-nowrap px-4 py-2.5 text-right font-medium">操作</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-divider-subtle">
-                {filteredBuckets.map((bucket) => {
-                  const canEditBucket = isProjectMode ? bucket.scope === 'project' : bucket.scope === 'global'
+            ) : filteredAccounts.length === 0 ? (
+              <Panel className="p-8">
+                <EmptyState
+                  icon="icon-[ri--search-line]"
+                  title={t('accounts.noMatchTitle')}
+                  description={t('accounts.noMatchDescription')}
+                />
+              </Panel>
+            ) : (
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                {filteredAccounts.map((account) => {
+                  const canEditAccount = isProjectMode
+                    ? account.scope === 'project'
+                    : account.scope === 'global'
                   return (
-                    <tr key={bucket.id} className="hover:bg-background-default-hover">
-                      <td className="px-4 py-3">
-                        <div className="flex items-center gap-2">
-                          <span className="font-semibold text-text-primary">{bucket.bucket_name}</span>
-                          {bucket.is_default && <Badge tone="blue">默认</Badge>}
-                        </div>
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-text-tertiary">
-                          <span>{bucket.name}</span>
-                          <span>·</span>
-                          <Badge tone={bucket.scope === 'project' ? 'blue' : 'gray'}>
-                            {bucket.scope === 'project' ? '项目专属' : '全局共享'}
-                          </Badge>
-                        </div>
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-3 text-text-secondary">{bucket.region}</td>
-                      <td className="whitespace-nowrap px-3 py-3 text-text-secondary">
-                        {bucket.root_prefix ? `${bucket.root_prefix}/` : '/'}
-                      </td>
-                      <td className="px-3 py-3">
-                        {bucket.cdn_domain ? (
-                          <div className="space-y-1">
-                            <div className="text-text-primary">{bucket.cdn_domain}</div>
-                            {bucket.cdn_refresh_enabled && <Badge tone="blue">CDN 刷新已启用</Badge>}
+                    <Panel key={account.id} className="flex flex-col justify-between gap-3 p-4">
+                      <div className="space-y-2.5">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="truncate text-text-primary system-md-semibold">
+                              {account.name}
+                            </div>
+                            <div className="mt-1 flex flex-wrap gap-1.5">
+                              <Badge tone={account.scope === 'project' ? 'blue' : 'gray'} size="small">
+                                {account.scope === 'project'
+                                  ? account.project_name
+                                    ? t('scopes.projectWithName', { name: account.project_name })
+                                    : t('scopes.projectShort')
+                                  : t('scopes.globalShort')}
+                              </Badge>
+                              <Badge tone="gray" size="small">
+                                {account.default_region}
+                              </Badge>
+                            </div>
                           </div>
-                        ) : (
-                          <span className="text-text-tertiary">未绑定（使用 COS 源站）</span>
-                        )}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-3 text-text-secondary">
-                        {[
-                          '读',
-                          bucket.allow_write ? '写' : null,
-                          bucket.allow_delete ? '删' : null,
-                          bucket.enable_sts_direct_upload ? 'STS 直传' : null,
-                        ]
-                          .filter(Boolean)
-                          .join(' / ')}
-                      </td>
-                      <td className="whitespace-nowrap px-4 py-3 text-right">
-                        <div className="inline-flex items-center gap-1">
+                        </div>
+                        <div className="grid grid-cols-2 gap-3 system-xs-regular">
+                          <div className="min-w-0">
+                            <div className="text-text-tertiary">{t('accounts.secretIdLabel')}</div>
+                            <div className="mt-0.5 truncate text-text-secondary">
+                              {account.secret_id_masked}
+                            </div>
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-text-tertiary">{t('accounts.appIdLabel')}</div>
+                            <div className="mt-0.5 truncate text-text-secondary tabular-nums">
+                              {account.app_id || '—'}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-divider-subtle pt-2.5">
+                        <span
+                          className={cn(
+                            'inline-flex items-center gap-1.5 system-xs-medium',
+                            account.has_secret_key ? 'text-text-success' : 'text-text-warning',
+                          )}
+                        >
+                          <StatusDot tone={account.has_secret_key ? 'success' : 'warning'} />
+                          {account.has_secret_key
+                            ? t('accounts.secretConfigured')
+                            : t('accounts.secretUnconfigured')}
+                        </span>
+                        <div className="flex flex-wrap items-center gap-1">
+                          {canEditAccount && (
+                            <Button
+                              variant="ghost"
+                              size="small"
+                              loading={fetchingBucketsAccountId === account.id}
+                              onClick={() => syncRemoteMutation.mutate(account.id)}
+                            >
+                              {t('accounts.fetchBuckets')}
+                            </Button>
+                          )}
                           <Button
                             variant="ghost"
                             size="small"
-                            onClick={() => testBucketMutation.mutate(bucket.id)}
+                            loading={testingAccountId === account.id}
+                            onClick={() => testAccountMutation.mutate(account.id)}
                           >
-                            测试
+                            {t('actions.test')}
                           </Button>
-                          {canEditBucket && (
+                          {canEditAccount && (
                             <>
                               <Button
                                 variant="ghost"
                                 size="small"
-                                onClick={() => configureCorsMutation.mutate(bucket.id)}
+                                onClick={() => openAccountDrawer(account)}
                               >
-                                一键 CORS
+                                {t('actions.edit')}
                               </Button>
                               <Button
                                 variant="ghost"
+                                tone="destructive"
                                 size="small"
-                                onClick={() => openBucketDialog(bucket)}
-                              >
-                                编辑
-                              </Button>
-                              <Button
-                                variant="ghost" tone="destructive"
-                                size="small"
+                                loading={deletingAccountId === account.id}
                                 onClick={async () => {
-                                  const ok = await confirm({
-                                    title: `确认移除存储桶「${bucket.bucket_name}」？`,
-                                    description: '仅移除 TaskNexus 中的接入配置，不会删除云端真实桶与数据。',
+                                  const confirmed = await confirm({
+                                    title: t('accounts.deleteConfirmTitle', { name: account.name }),
+                                    description: t('accounts.deleteConfirmDescription'),
                                     destructive: true,
                                   })
-                                  if (ok) deleteBucketMutation.mutate(bucket.id)
+                                  if (confirmed) deleteAccountMutation.mutate(account.id)
                                 }}
                               >
-                                删除
+                                {t('actions.delete')}
                               </Button>
                             </>
                           )}
                         </div>
-                      </td>
-                    </tr>
+                      </div>
+                    </Panel>
                   )
                 })}
-              </tbody>
-            </table>
+              </div>
+            )}
           </div>
         )}
-      </Panel>
 
-      {isProjectMode && (
-        <Panel className="space-y-4 p-4">
-          <div className="flex items-center justify-between">
-            <div>
-              <div className="text-sm font-semibold text-text-primary">项目默认绑定策略</div>
-              <div className="text-xs text-text-tertiary">
-                配置当前项目在工作流编排与制品上传时默认选中的存储桶、目录前缀及允许引用的全局存储桶白名单
-              </div>
-            </div>
-            <Button
-              variant="primary"
-              size="small"
-              disabled={!bindingDirty || saveBindingMutation.isPending}
-              onClick={() => saveBindingMutation.mutate()}
-            >
-              保存项目绑定
-            </Button>
-          </div>
-          <div className="grid grid-cols-1 gap-4 md:grid-cols-3">
-            <Field label="当前项目默认存储桶">
-              <Select
-                value={defaultBucketId}
-                onChange={(value) => {
-                  setDefaultBucketId(value)
-                  setBindingDirty(true)
-                }}
-                options={[
-                  { value: '', label: '自动继承默认桶' },
-                  ...buckets.map((item) => ({
-                    value: String(item.id),
-                    label: `${item.bucket_name} (${item.scope === 'project' ? '项目专属' : '全局'})`,
-                  })),
-                ]}
-              />
-            </Field>
-            <Field label="默认工作流目录前缀">
-              <Input
-                value={defaultPrefix}
-                placeholder="例如 gem/apk"
-                onChange={(event) => {
-                  setDefaultPrefix(event.target.value)
-                  setBindingDirty(true)
-                }}
-              />
-            </Field>
-            <Field label="允许引用的全局存储桶白名单（留空表示全部可用）">
-              <MultiSelect
-                value={allowedGlobalIds}
-                onChange={(values) => {
-                  setAllowedGlobalIds(values)
-                  setBindingDirty(true)
-                }}
-                options={globalBuckets.map((item) => ({
-                  value: String(item.id),
-                  label: `${item.bucket_name} (${item.name})`,
-                }))}
-                placeholder="选择允许引用的全局桶"
-              />
-            </Field>
-          </div>
-          <div className="flex items-center justify-between border-t border-divider-subtle pt-3 text-xs">
-            <span className="text-text-secondary">新建上传任务默认勾选「上传完成后自动触发 CDN 刷新」</span>
-            <Switch
-              checked={defaultCdnRefresh}
-              onChange={(checked) => {
-                setDefaultCdnRefresh(checked)
-                setBindingDirty(true)
-              }}
-            />
-          </div>
-        </Panel>
-      )}
-
-      <Dialog
-        open={accountDialogOpen}
-        onOpenChange={(nextOpen) => {
-          if (!nextOpen) setAccountDialogOpen(false)
-        }}
-        title={editingAccount ? '编辑腾讯云账号' : isProjectMode ? '添加项目独立腾讯云账号' : '添加全局腾讯云账号'}
-        width={640}
-      >
-        <div className="space-y-3">
-          <div className="grid grid-cols-2 gap-3">
-            <Field label="展示名称">
-              <Input value={accountName} onChange={(event) => setAccountName(event.target.value)} placeholder="例如 GEM 客户端独立账号" />
-            </Field>
-            <Field label="唯一标识 (slug)">
-              <Input value={accountSlug} onChange={(event) => setAccountSlug(event.target.value)} placeholder="例如 gem-client-cos" />
-            </Field>
-          </div>
-          <div className="grid grid-cols-2 gap-3">
-            <Field label="SecretId">
-              <Input value={accountSecretId} onChange={(event) => setAccountSecretId(event.target.value)} placeholder="AKID..." />
-            </Field>
-            <Field label="AppID（可选）">
-              <Input value={accountAppId} onChange={(event) => setAccountAppId(event.target.value)} placeholder="例如 1258000000" />
-            </Field>
-          </div>
-          <Field label={editingAccount ? 'SecretKey（留空则保持原加密密钥不变）' : 'SecretKey'}>
-            <Input
-              type="password"
-              value={accountSecretKey}
-              onChange={(event) => setAccountSecretKey(event.target.value)}
-              placeholder="输入腾讯云 CAM 子账号 SecretKey"
-            />
-          </Field>
-          <div className="grid grid-cols-2 gap-3">
-            <Field label="默认地域">
-              <Select value={accountRegion} onChange={setAccountRegion} options={REGION_OPTIONS} />
-            </Field>
-            <Field label="自定义 STS 域名（可选）">
-              <Input
-                value={accountStsEndpoint}
-                onChange={(event) => setAccountStsEndpoint(event.target.value)}
-                placeholder="留空使用 sts.tencentcloudapi.com"
-              />
-            </Field>
-          </div>
-          <Field label="备注">
-            <Input value={accountDescription} onChange={(event) => setAccountDescription(event.target.value)} />
-          </Field>
-          <div className="flex justify-end gap-2 pt-2">
-            <Button variant="secondary" onClick={() => setAccountDialogOpen(false)}>
-              取消
-            </Button>
-            <Button
-              variant="primary"
-              disabled={!accountName.trim() || !accountSlug.trim() || !accountSecretId.trim() || saveAccountMutation.isPending}
-              onClick={() => saveAccountMutation.mutate()}
-            >
-              保存账号
-            </Button>
-          </div>
-        </div>
-      </Dialog>
-
-      <Dialog
-        open={bucketDialogOpen}
-        onOpenChange={(nextOpen) => {
-          if (!nextOpen) setBucketDialogOpen(false)
-        }}
-        title={editingBucket ? '编辑存储桶配置' : '接入腾讯云 COS 存储桶'}
-        width={760}
-      >
-        <div className="space-y-3">
-          <div className="grid grid-cols-2 gap-3">
-            <Field label="关联腾讯云账号">
-              <Select
-                value={bucketAccountId}
-                onChange={setBucketAccountId}
-                placeholder={
-                  selectableAccounts.length === 0
-                    ? '暂无可用的全局腾讯云账号'
-                    : '请选择关联的腾讯云账号'
-                }
-                options={selectableAccounts.map((item) => ({
-                  value: String(item.id),
-                  label: `${item.name} (${item.scope === 'project' ? '项目专属' : '全局'})`,
-                }))}
-              />
-            </Field>
-            <Field label="所属地域 (Region)">
-              <Select value={bucketRegion} onChange={setBucketRegion} options={REGION_OPTIONS} />
-            </Field>
-          </div>
-          <div className="grid grid-cols-3 gap-3">
-            <Field label="展示名称">
-              <Input value={bucketNameLabel} onChange={(event) => setBucketNameLabel(event.target.value)} placeholder="发版安装包桶" />
-            </Field>
-            <Field label="唯一标识 (slug)">
-              <Input value={bucketSlug} onChange={(event) => setBucketSlug(event.target.value)} placeholder="gem-release" />
-            </Field>
-            <Field label="COS BucketName-APPID">
-              <Input value={bucketCosName} onChange={(event) => setBucketCosName(event.target.value)} placeholder="gem-release-1258000000" />
-            </Field>
-          </div>
-          <div className="grid grid-cols-3 gap-3">
-            <Field label="挂载根前缀（子账号仅授权特定路径时必填）">
-              <Input value={bucketRootPrefix} onChange={(event) => setBucketRootPrefix(event.target.value)} placeholder="例如 gem/apk（不含前后斜杠）" />
-            </Field>
-            <Field label="绑定 CDN 加速域名">
-              <Input value={bucketCdnDomain} onChange={(event) => setBucketCdnDomain(event.target.value)} placeholder="https://cdn-dl.gem.io" />
-            </Field>
-            <Field label="自定义源站域名（可选）">
-              <Input value={bucketCustomDomain} onChange={(event) => setBucketCustomDomain(event.target.value)} placeholder="可选" />
-            </Field>
-          </div>
-          <div className="grid grid-cols-3 gap-3">
-            <Field label="接入端点模式">
-              <Select
-                value={bucketEndpointMode}
-                onChange={(value) => setBucketEndpointMode(value as 'public' | 'internal' | 'accelerate')}
-                options={[
-                  { value: 'public', label: '公网域名' },
-                  { value: 'internal', label: '腾讯云内网域名' },
-                  { value: 'accelerate', label: '全球加速域名' },
-                ]}
-              />
-            </Field>
-            <Field label="默认 ACL">
-              <Select
-                value={bucketDefaultAcl}
-                onChange={(value) => setBucketDefaultAcl(value as 'default' | 'private' | 'public-read')}
-                options={[
-                  { value: 'default', label: '继承桶策略' },
-                  { value: 'private', label: '私有读写' },
-                  { value: 'public-read', label: '公有读私有写' },
-                ]}
-              />
-            </Field>
-            <Field label="默认存储类型">
-              <Select
-                value={bucketDefaultStorageClass}
-                onChange={(value) => setBucketDefaultStorageClass(value as CosStorageClass)}
-                options={STORAGE_CLASS_OPTIONS}
-              />
-            </Field>
-          </div>
-          <Field label="默认 Cache-Control">
-            <Input
-              value={bucketDefaultCacheControl}
-              onChange={(event) => setBucketDefaultCacheControl(event.target.value)}
-              placeholder="例如 public, max-age=3600"
-            />
-          </Field>
-          <div className="grid grid-cols-2 gap-3 rounded-lg border border-divider-regular bg-background-section p-3 text-xs">
-            <div className="flex items-center justify-between">
-              <span>允许写入对象</span>
-              <Switch checked={bucketAllowWrite} onChange={setBucketAllowWrite} />
-            </div>
-            <div className="flex items-center justify-between">
-              <span>允许删除对象</span>
-              <Switch checked={bucketAllowDelete} onChange={setBucketAllowDelete} />
-            </div>
-            <div className="flex items-center justify-between">
-              <span>开启 STS 浏览器分片直传</span>
-              <Switch checked={bucketEnableSts} onChange={setBucketEnableSts} />
-            </div>
-            <div className="flex items-center justify-between">
-              <span>启用腾讯云 CDN 刷新预热</span>
-              <Switch checked={bucketCdnRefreshEnabled} onChange={setBucketCdnRefreshEnabled} />
-            </div>
-            <div className="flex items-center justify-between">
-              <span>设为当前作用域默认桶</span>
-              <Switch checked={bucketIsDefault} onChange={setBucketIsDefault} />
-            </div>
-          </div>
-          <div className="flex justify-end gap-2 pt-2">
-            <Button variant="secondary" onClick={() => setBucketDialogOpen(false)}>
-              取消
-            </Button>
-            <Button
-              variant="primary"
-              disabled={!bucketAccountId || !bucketNameLabel.trim() || !bucketSlug.trim() || !bucketCosName.trim() || saveBucketMutation.isPending}
-              onClick={() => saveBucketMutation.mutate()}
-            >
-              保存存储桶
-            </Button>
-          </div>
-        </div>
-      </Dialog>
-
-      <Dialog
-        open={syncDialogAccountId !== null}
-        onOpenChange={(nextOpen) => {
-          if (!nextOpen) setSyncDialogAccountId(null)
-        }}
-        title="从腾讯云导入存储桶"
-        description="点击任一云端存储桶即可预填表单并快速接入"
-        width={640}
-      >
-        <div className="max-h-80 space-y-2 overflow-y-auto">
-          {remoteBuckets.length === 0 ? (
-            <div className="py-6 text-center text-xs text-text-tertiary">未查询到可访问的云端存储桶</div>
-          ) : (
-            remoteBuckets.map((item) => (
-              <div
-                key={item.bucket_name}
-                className="flex items-center justify-between rounded-lg border border-divider-regular p-3 text-xs"
-              >
-                <div>
-                  <div className="font-semibold text-text-primary">{item.bucket_name}</div>
-                  <div className="mt-0.5 text-text-tertiary">{item.region}</div>
-                </div>
-                <Button
-                  variant="secondary"
-                  size="small"
-                  onClick={() => {
-                    const accountId = syncDialogAccountId!
-                    setSyncDialogAccountId(null)
-                    openBucketDialog(undefined, {
-                      accountId,
-                      bucketName: item.bucket_name,
-                      region: item.region,
-                    })
-                  }}
+        {activeTab === 'buckets' && (
+          <div className="space-y-4">
+            <ResourceToolbar
+              search={bucketSearch}
+              onSearchChange={setBucketSearch}
+              searchPlaceholder={t('buckets.searchPlaceholder')}
+              filters={
+                isProjectMode ? (
+                  <SegmentedControl
+                    value={bucketScopeFilter}
+                    size="small"
+                    onChange={(value) => setBucketScopeFilter(value as ScopeFilter)}
+                    options={scopeFilterOptions}
+                  />
+                ) : undefined
+              }
+              summary={t('buckets.countSummary', { count: filteredBuckets.length })}
+              actions={
+                <Tooltip
+                  content={
+                    isProjectMode
+                      ? t('buckets.addDisabledProjectHint')
+                      : t('buckets.addDisabledGlobalHint')
+                  }
+                  disabled={selectableAccounts.length > 0}
                 >
-                  导入接入
-                </Button>
+                  <span className="inline-flex">
+                    <Button
+                      variant="primary"
+                      size="small"
+                      disabled={selectableAccounts.length === 0}
+                      onClick={() => openBucketDrawer()}
+                    >
+                      <span className="icon-[ri--add-line] size-3.5" />
+                      {t('buckets.addButton')}
+                    </Button>
+                  </span>
+                </Tooltip>
+              }
+            />
+
+            <SettingsSection
+              icon="icon-[ri--database-2-line]"
+              iconTone="accent"
+              title={t('buckets.sectionTitle')}
+              description={t('buckets.sectionDescription')}
+              badge={
+                <Badge tone="gray" size="small" className="tabular-nums">
+                  {filteredBuckets.length}
+                </Badge>
+              }
+              noPadding
+            >
+              {buckets.length === 0 ? (
+                <div className="p-8">
+                  <EmptyState
+                    icon="icon-[ri--database-2-line]"
+                    title={t('buckets.emptyTitle')}
+                    description={t('buckets.emptyDescription')}
+                  />
+                </div>
+              ) : filteredBuckets.length === 0 ? (
+                <div className="p-8">
+                  <EmptyState
+                    icon="icon-[ri--search-line]"
+                    title={t('buckets.noMatchTitle')}
+                    description={t('buckets.noMatchDescription')}
+                  />
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left system-xs-regular">
+                    <thead className="border-b border-divider-regular bg-background-section text-text-tertiary">
+                      <tr>
+                        <th className="px-4 py-2.5 system-xs-medium">{t('buckets.columns.bucket')}</th>
+                        <th className="whitespace-nowrap px-3 py-2.5 system-xs-medium">
+                          {t('buckets.columns.region')}
+                        </th>
+                        <th className="whitespace-nowrap px-3 py-2.5 system-xs-medium">
+                          {t('buckets.columns.rootPrefix')}
+                        </th>
+                        <th className="px-3 py-2.5 system-xs-medium">{t('buckets.columns.cdnDomain')}</th>
+                        <th className="whitespace-nowrap px-3 py-2.5 system-xs-medium">
+                          {t('buckets.columns.permissions')}
+                        </th>
+                        <th className="whitespace-nowrap px-4 py-2.5 text-right system-xs-medium">
+                          {t('buckets.columns.actions')}
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-divider-subtle">
+                      {filteredBuckets.map((bucket) => {
+                        const canEditBucket = isProjectMode
+                          ? bucket.scope === 'project'
+                          : bucket.scope === 'global'
+                        return (
+                          <tr key={bucket.id} className="hover:bg-background-default-hover">
+                            <td className="px-4 py-3">
+                              <div className="flex items-center gap-2">
+                                <span className="text-text-primary system-sm-semibold tabular-nums">
+                                  {bucket.bucket_name}
+                                </span>
+                                {bucket.is_default && (
+                                  <Badge tone="blue" size="small">
+                                    {t('buckets.defaultBadge')}
+                                  </Badge>
+                                )}
+                              </div>
+                              <div className="mt-1 flex flex-wrap items-center gap-1.5 text-text-tertiary system-xs-regular">
+                                <span>{bucket.name}</span>
+                                <span>·</span>
+                                <Badge tone={bucket.scope === 'project' ? 'blue' : 'gray'} size="small">
+                                  {bucket.scope === 'project'
+                                    ? t('scopes.projectShort')
+                                    : t('scopes.globalShort')}
+                                </Badge>
+                              </div>
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-3 text-text-secondary">
+                              {bucket.region}
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-3 text-text-secondary">
+                              {bucket.root_prefix ? `${bucket.root_prefix}/` : '/'}
+                            </td>
+                            <td className="px-3 py-3">
+                              {bucket.cdn_domain ? (
+                                <div className="space-y-1">
+                                  <div className="text-text-primary">{bucket.cdn_domain}</div>
+                                  {bucket.cdn_refresh_enabled && (
+                                    <Badge tone="blue" size="small">
+                                      {t('buckets.cdnRefreshEnabledBadge')}
+                                    </Badge>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="text-text-tertiary">{t('buckets.cdnUnbound')}</span>
+                              )}
+                            </td>
+                            <td className="whitespace-nowrap px-3 py-3 text-text-secondary">
+                              {[
+                                t('buckets.permRead'),
+                                bucket.allow_write ? t('buckets.permWrite') : null,
+                                bucket.allow_delete ? t('buckets.permDelete') : null,
+                                bucket.enable_sts_direct_upload ? t('buckets.permSts') : null,
+                              ]
+                                .filter(Boolean)
+                                .join(' / ')}
+                            </td>
+                            <td className="whitespace-nowrap px-4 py-3 text-right">
+                              <div className="inline-flex items-center gap-1">
+                                <Button
+                                  variant="ghost"
+                                  size="small"
+                                  loading={testingBucketId === bucket.id}
+                                  onClick={() => testBucketMutation.mutate(bucket.id)}
+                                >
+                                  {t('actions.test')}
+                                </Button>
+                                {canEditBucket && (
+                                  <>
+                                    <Button
+                                      variant="ghost"
+                                      size="small"
+                                      loading={configuringCorsBucketId === bucket.id}
+                                      onClick={() => configureCorsMutation.mutate(bucket.id)}
+                                    >
+                                      {t('buckets.configureCors')}
+                                    </Button>
+                                    <Button
+                                      variant="ghost"
+                                      size="small"
+                                      onClick={() => openBucketDrawer(bucket)}
+                                    >
+                                      {t('actions.edit')}
+                                    </Button>
+                                    <Button
+                                      variant="ghost"
+                                      tone="destructive"
+                                      size="small"
+                                      loading={deletingBucketId === bucket.id}
+                                      onClick={async () => {
+                                        const confirmed = await confirm({
+                                          title: t('buckets.deleteConfirmTitle', {
+                                            bucketName: bucket.bucket_name,
+                                          }),
+                                          description: t('buckets.deleteConfirmDescription'),
+                                          destructive: true,
+                                        })
+                                        if (confirmed) deleteBucketMutation.mutate(bucket.id)
+                                      }}
+                                    >
+                                      {t('actions.delete')}
+                                    </Button>
+                                  </>
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </SettingsSection>
+          </div>
+        )}
+
+        <Drawer
+          open={accountDrawerOpen}
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) setAccountDrawerOpen(false)
+          }}
+          title={
+            editingAccount
+              ? t('accounts.drawerEditTitle')
+              : isProjectMode
+                ? t('accounts.drawerCreateProjectTitle')
+                : t('accounts.drawerCreateGlobalTitle')
+          }
+          description={
+            isProjectMode
+              ? t('accounts.drawerDescriptionProject')
+              : t('accounts.drawerDescriptionGlobal')
+          }
+          width={560}
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setAccountDrawerOpen(false)}>
+                {t('actions.cancel')}
+              </Button>
+              <Button
+                variant="primary"
+                loading={saveAccountMutation.isPending}
+                onClick={handleSaveAccount}
+              >
+                {t('accounts.saveButton')}
+              </Button>
+            </>
+          }
+        >
+          <div className="space-y-4">
+            <SettingsSection
+              icon="icon-[ri--key-2-line]"
+              iconTone="accent"
+              title={t('accounts.sectionBasicTitle')}
+            >
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Field label={t('accounts.nameLabel')} required error={accountErrors.name}>
+                  <Input
+                    value={accountName}
+                    invalid={Boolean(accountErrors.name)}
+                    placeholder={t('accounts.namePlaceholder')}
+                    onChange={(event) => {
+                      setAccountName(event.target.value)
+                      setAccountErrors((previous) => ({ ...previous, name: undefined }))
+                    }}
+                  />
+                </Field>
+                <Field label={t('accounts.slugLabel')} required error={accountErrors.slug}>
+                  <Input
+                    value={accountSlug}
+                    invalid={Boolean(accountErrors.slug)}
+                    placeholder={t('accounts.slugPlaceholder')}
+                    onChange={(event) => {
+                      setAccountSlug(event.target.value)
+                      setAccountErrors((previous) => ({ ...previous, slug: undefined }))
+                    }}
+                  />
+                </Field>
               </div>
-            ))
-          )}
-        </div>
-      </Dialog>
-    </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Field label={t('accounts.secretIdFieldLabel')} required error={accountErrors.secretId}>
+                  <Input
+                    value={accountSecretId}
+                    invalid={Boolean(accountErrors.secretId)}
+                    placeholder={t('accounts.secretIdPlaceholder')}
+                    onChange={(event) => {
+                      setAccountSecretId(event.target.value)
+                      setAccountErrors((previous) => ({ ...previous, secretId: undefined }))
+                    }}
+                  />
+                </Field>
+                <Field label={t('accounts.appIdFieldLabel')}>
+                  <Input
+                    value={accountAppId}
+                    className="tabular-nums"
+                    placeholder={t('accounts.appIdPlaceholder')}
+                    onChange={(event) => setAccountAppId(event.target.value)}
+                  />
+                </Field>
+              </div>
+              <SecretField
+                label={t('accounts.secretKeyLabel')}
+                value={accountSecretKey}
+                configured={Boolean(editingAccount?.has_secret_key)}
+                required={!editingAccount}
+                hint={editingAccount ? t('accounts.secretKeyHintEdit') : undefined}
+                error={accountErrors.secretKey}
+                placeholder={editingAccount ? undefined : t('accounts.secretKeyPlaceholder')}
+                onChange={(value) => {
+                  setAccountSecretKey(value)
+                  setAccountErrors((previous) => ({ ...previous, secretKey: undefined }))
+                }}
+              />
+            </SettingsSection>
+
+            <SettingsSection
+              icon="icon-[ri--cloud-line]"
+              iconTone="neutral"
+              title={t('accounts.sectionEndpointTitle')}
+            >
+              <Field label={t('accounts.regionLabel')}>
+                <Select value={accountRegion} onChange={setAccountRegion} options={regionOptions} />
+              </Field>
+              <Field label={t('accounts.stsEndpointLabel')}>
+                <Input
+                  value={accountStsEndpoint}
+                  placeholder={t('accounts.stsEndpointPlaceholder')}
+                  onChange={(event) => setAccountStsEndpoint(event.target.value)}
+                />
+              </Field>
+              <Field label={t('accounts.descriptionLabel')}>
+                <Input
+                  value={accountDescription}
+                  placeholder={t('accounts.descriptionPlaceholder')}
+                  onChange={(event) => setAccountDescription(event.target.value)}
+                />
+              </Field>
+            </SettingsSection>
+          </div>
+        </Drawer>
+
+        <Drawer
+          open={bucketDrawerOpen}
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) setBucketDrawerOpen(false)
+          }}
+          title={editingBucket ? t('buckets.drawerEditTitle') : t('buckets.drawerCreateTitle')}
+          description={t('buckets.drawerDescription')}
+          width={560}
+          footer={
+            <>
+              <Button variant="secondary" onClick={() => setBucketDrawerOpen(false)}>
+                {t('actions.cancel')}
+              </Button>
+              <Button
+                variant="primary"
+                loading={saveBucketMutation.isPending}
+                onClick={handleSaveBucket}
+              >
+                {t('buckets.saveButton')}
+              </Button>
+            </>
+          }
+        >
+          <div className="space-y-4">
+            <SettingsSection
+              icon="icon-[ri--database-2-line]"
+              iconTone="accent"
+              title={t('buckets.sectionBasicTitle')}
+            >
+              <Field label={t('buckets.accountLabel')} required error={bucketErrors.accountId}>
+                <Select
+                  value={bucketAccountId}
+                  onChange={(value) => {
+                    setBucketAccountId(value)
+                    setBucketErrors((previous) => ({ ...previous, accountId: undefined }))
+                  }}
+                  placeholder={
+                    selectableAccounts.length === 0
+                      ? t('buckets.accountEmptyPlaceholder')
+                      : t('buckets.accountPlaceholder')
+                  }
+                  options={selectableAccounts.map((item) => ({
+                    value: String(item.id),
+                    label: t('buckets.accountOption', {
+                      name: item.name,
+                      scope:
+                        item.scope === 'project'
+                          ? t('scopes.projectShort')
+                          : t('scopes.globalTag'),
+                    }),
+                  }))}
+                />
+              </Field>
+              <Field label={t('buckets.regionLabel')} required error={bucketErrors.region}>
+                <Select
+                  value={bucketRegion}
+                  onChange={(value) => {
+                    setBucketRegion(value)
+                    setBucketErrors((previous) => ({ ...previous, region: undefined }))
+                  }}
+                  options={regionOptions}
+                />
+              </Field>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Field label={t('buckets.nameLabel')} required error={bucketErrors.name}>
+                  <Input
+                    value={bucketNameLabel}
+                    invalid={Boolean(bucketErrors.name)}
+                    placeholder={t('buckets.namePlaceholder')}
+                    onChange={(event) => {
+                      setBucketNameLabel(event.target.value)
+                      setBucketErrors((previous) => ({ ...previous, name: undefined }))
+                    }}
+                  />
+                </Field>
+                <Field label={t('buckets.slugLabel')} required error={bucketErrors.slug}>
+                  <Input
+                    value={bucketSlug}
+                    invalid={Boolean(bucketErrors.slug)}
+                    placeholder={t('buckets.slugPlaceholder')}
+                    onChange={(event) => {
+                      setBucketSlug(event.target.value)
+                      setBucketErrors((previous) => ({ ...previous, slug: undefined }))
+                    }}
+                  />
+                </Field>
+              </div>
+              <Field label={t('buckets.cosNameLabel')} required error={bucketErrors.cosName}>
+                <Input
+                  value={bucketCosName}
+                  invalid={Boolean(bucketErrors.cosName)}
+                  placeholder={t('buckets.cosNamePlaceholder')}
+                  onChange={(event) => {
+                    setBucketCosName(event.target.value)
+                    setBucketErrors((previous) => ({ ...previous, cosName: undefined }))
+                  }}
+                />
+              </Field>
+            </SettingsSection>
+
+            <SettingsSection
+              icon="icon-[ri--cloud-line]"
+              iconTone="neutral"
+              title={t('buckets.sectionRoutingTitle')}
+            >
+              <Field label={t('buckets.rootPrefixLabel')} hint={t('buckets.rootPrefixHint')}>
+                <Input
+                  value={bucketRootPrefix}
+                  placeholder={t('buckets.rootPrefixPlaceholder')}
+                  onChange={(event) => setBucketRootPrefix(event.target.value)}
+                />
+              </Field>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Field label={t('buckets.cdnDomainLabel')}>
+                  <Input
+                    value={bucketCdnDomain}
+                    placeholder={t('buckets.cdnDomainPlaceholder')}
+                    onChange={(event) => setBucketCdnDomain(event.target.value)}
+                  />
+                </Field>
+                <Field label={t('buckets.customDomainLabel')}>
+                  <Input
+                    value={bucketCustomDomain}
+                    placeholder={t('buckets.customDomainPlaceholder')}
+                    onChange={(event) => setBucketCustomDomain(event.target.value)}
+                  />
+                </Field>
+              </div>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <Field label={t('buckets.endpointModeLabel')}>
+                  <Select
+                    value={bucketEndpointMode}
+                    onChange={(value) =>
+                      setBucketEndpointMode(value as 'public' | 'internal' | 'accelerate')
+                    }
+                    options={[
+                      { value: 'public', label: t('buckets.endpointModes.public') },
+                      { value: 'internal', label: t('buckets.endpointModes.internal') },
+                      { value: 'accelerate', label: t('buckets.endpointModes.accelerate') },
+                    ]}
+                  />
+                </Field>
+                <Field label={t('buckets.defaultAclLabel')}>
+                  <Select
+                    value={bucketDefaultAcl}
+                    onChange={(value) =>
+                      setBucketDefaultAcl(value as 'default' | 'private' | 'public-read')
+                    }
+                    options={[
+                      { value: 'default', label: t('buckets.acls.default') },
+                      { value: 'private', label: t('buckets.acls.private') },
+                      { value: 'public-read', label: t('buckets.acls.public-read') },
+                    ]}
+                  />
+                </Field>
+              </div>
+              <Field label={t('buckets.defaultStorageClassLabel')}>
+                <Select
+                  value={bucketDefaultStorageClass}
+                  onChange={(value) => setBucketDefaultStorageClass(value as CosStorageClass)}
+                  options={storageClassOptions}
+                />
+              </Field>
+              <Field label={t('buckets.defaultCacheControlLabel')}>
+                <Input
+                  value={bucketDefaultCacheControl}
+                  placeholder={t('buckets.defaultCacheControlPlaceholder')}
+                  onChange={(event) => setBucketDefaultCacheControl(event.target.value)}
+                />
+              </Field>
+            </SettingsSection>
+
+            <SettingsSection
+              icon="icon-[ri--settings-3-line]"
+              iconTone="green"
+              title={t('buckets.sectionPoliciesTitle')}
+            >
+              <div className="space-y-2.5">
+                <SettingSwitch
+                  compact
+                  title={t('buckets.allowWriteTitle')}
+                  description={t('buckets.allowWriteDescription')}
+                  checked={bucketAllowWrite}
+                  onChange={setBucketAllowWrite}
+                />
+                <SettingSwitch
+                  compact
+                  title={t('buckets.allowDeleteTitle')}
+                  description={t('buckets.allowDeleteDescription')}
+                  checked={bucketAllowDelete}
+                  onChange={setBucketAllowDelete}
+                />
+                <SettingSwitch
+                  compact
+                  title={t('buckets.enableStsTitle')}
+                  description={t('buckets.enableStsDescription')}
+                  checked={bucketEnableSts}
+                  onChange={setBucketEnableSts}
+                />
+                <SettingSwitch
+                  compact
+                  title={t('buckets.cdnRefreshTitle')}
+                  description={t('buckets.cdnRefreshDescription')}
+                  checked={bucketCdnRefreshEnabled}
+                  onChange={setBucketCdnRefreshEnabled}
+                />
+                <SettingSwitch
+                  compact
+                  title={t('buckets.isDefaultTitle')}
+                  description={t('buckets.isDefaultDescription')}
+                  checked={bucketIsDefault}
+                  onChange={setBucketIsDefault}
+                />
+              </div>
+            </SettingsSection>
+          </div>
+        </Drawer>
+
+        <Dialog
+          open={syncDialogAccountId !== null}
+          onOpenChange={(nextOpen) => {
+            if (!nextOpen) setSyncDialogAccountId(null)
+          }}
+          title={t('remoteImport.title')}
+          description={t('remoteImport.description')}
+          width={640}
+        >
+          <div className="max-h-80 space-y-2 overflow-y-auto">
+            {remoteBuckets.length === 0 ? (
+              <div className="py-6 text-center text-text-tertiary system-xs-regular">
+                {t('remoteImport.empty')}
+              </div>
+            ) : (
+              remoteBuckets.map((item) => (
+                <div
+                  key={item.bucket_name}
+                  className="flex items-center justify-between rounded-lg border border-divider-regular p-3 system-xs-regular"
+                >
+                  <div>
+                    <div className="text-text-primary system-sm-semibold tabular-nums">
+                      {item.bucket_name}
+                    </div>
+                    <div className="mt-0.5 text-text-tertiary">{item.region}</div>
+                  </div>
+                  <Button
+                    variant="secondary"
+                    size="small"
+                    onClick={() => {
+                      const accountId = syncDialogAccountId!
+                      setSyncDialogAccountId(null)
+                      openBucketDrawer(undefined, {
+                        accountId,
+                        bucketName: item.bucket_name,
+                        region: item.region,
+                      })
+                    }}
+                  >
+                    {t('remoteImport.importButton')}
+                  </Button>
+                </div>
+              ))
+            )}
+          </div>
+        </Dialog>
+      </div>
+    </SettingsQueryGuard>
   )
 }
 
