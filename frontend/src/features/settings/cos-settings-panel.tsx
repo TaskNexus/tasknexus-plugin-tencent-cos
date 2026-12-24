@@ -728,7 +728,7 @@ function CosSettingsWorkspace({ projectId = null, onDirtyChange }: CosSettingsWo
                 />
               </Panel>
             ) : (
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <div className="grid grid-cols-1 gap-3.5 md:grid-cols-2 2xl:grid-cols-3">
                 {filteredAccounts.map((account) => {
                   const canEditAccount = isProjectMode
                     ? account.scope === 'project'

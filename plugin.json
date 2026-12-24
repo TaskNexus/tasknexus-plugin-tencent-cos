@@ -1,7 +1,7 @@
 {
   "id": "tencent_cos",
   "name": "腾讯云 COS",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "腾讯云对象存储（COS）与 CDN 刷新预热统一管理插件：支持平台全局与项目独立多账号凭证、多存储桶接入、CORS 检测与一键配置、STS 浏览器大文件分片直传、预签名临时分享与扫码下载、在线预览编辑、文件中心内网直转、工作流原生组件与参数控件、跨插件存储服务及 AI MCP 工具。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-tencent-cos",
