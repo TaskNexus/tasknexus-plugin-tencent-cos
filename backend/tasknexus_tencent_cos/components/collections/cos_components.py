@@ -41,15 +41,15 @@ def _as_bool(value: Any, default: bool = False) -> bool:
 
 
 def _resolve_execution_context(parent_data) -> tuple[Any, Any]:
-    project_id = parent_data.get_one_of_inputs("project_id")
+    project_id = parent_data.get_one_of_inputs("tn_project_id")
     project = get_project_by_id(project_id) if project_id not in (None, "") else None
     operator = None
-    task_id = parent_data.get_one_of_inputs("task_id")
+    task_id = parent_data.get_one_of_inputs("tn_task_id")
     if task_id not in (None, ""):
-        task = TaskInstance.objects.select_related("project", "created_by").filter(id=int(task_id)).first()
+        task = TaskInstance.objects.select_related("workflow__project", "created_by").filter(id=int(task_id)).first()
         if task is not None:
             if project is None:
-                project = task.project
+                project = getattr(task.workflow, "project", None)
             operator = task.created_by
     return project, operator
 
