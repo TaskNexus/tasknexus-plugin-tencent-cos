@@ -1,7 +1,16 @@
+pub mod auth;
+pub mod cleanup;
+pub mod cos;
+pub mod internal;
+pub mod signing;
+pub mod tc3;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::body::Body;
+use axum::extract::DefaultBodyLimit;
 use axum::{
     Json, Router,
     extract::{Multipart, Path, Query, State},
@@ -10,19 +19,51 @@ use axum::{
     routing::{get, post},
 };
 use chrono::{DateTime, Utc};
-use hmac::{Hmac, Mac};
+use futures_util::stream::try_unfold;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha1::{Digest as Sha1Digest, Sha1};
-use sha2::Sha256;
 use sqlx::{PgPool, Row};
 use tower::Layer;
 use tower_http::cors::CorsLayer;
 use tower_http::normalize_path::{NormalizePath, NormalizePathLayer};
 use uuid::Uuid;
 
-type HmacSha1 = Hmac<Sha1>;
-type HmacSha256 = Hmac<Sha256>;
+use crate::auth::{
+    CallerContext, PERMISSION_CDN_REFRESH, PERMISSION_DELETE, PERMISSION_MANAGE, PERMISSION_VIEW,
+    PERMISSION_WRITE, check_cos_permission, ensure_project_exists, get_user_accessible_project_ids,
+    has_cos_permission, load_project_cos_binding, resolve_authenticated_caller,
+    verify_proxy_token_if_configured,
+};
+use crate::cleanup::{
+    internal_cleanup_preview, internal_cleanup_providers, internal_cleanup_run,
+};
+use crate::cos::{
+    CopyObjectOptions, FileCenterImportParams, PutObjectOptions, UpdateObjectMetaOptions,
+    call_host_file_center_service, configure_bucket_cors, copy_move_bucket_object,
+    delete_bucket_objects, download_bucket_object_response, execute_file_center_import,
+    head_bucket_object, inspect_bucket_cors, list_bucket_object_versions, list_bucket_objects,
+    list_remote_buckets_for_account, mkdir_bucket_object, presign_bucket_object,
+    put_bucket_object_bytes, read_bucket_object_text, resolve_account_secret_key,
+    test_account_connection, test_bucket_connection, trigger_bucket_cdn_refresh,
+    update_bucket_object_metadata, write_bucket_object_text,
+};
+use crate::internal::{
+    internal_call_mcp, internal_call_service, internal_execute_component, internal_health,
+    internal_hook, internal_manifest,
+};
+use crate::signing::{encode_cos_key, ensure_https_prefix, join_relative_path, percent_encode};
+use crate::tc3::issue_sts_credentials_remote;
+
+pub use crate::signing::{
+    MAX_TEXT_EDIT_BYTES, MULTIPART_PART_SIZE_BYTES, MULTIPART_THRESHOLD_BYTES,
+    build_batch_delete_xml, build_cors_xml, build_cos_host, build_cos_object_url,
+    build_cos_v5_authorization, build_cos_v5_authorization_at, compute_content_md5_base64,
+    guess_content_type, mask_secret_id, normalize_relative_path, percent_decode,
+    sign_request_digest,
+};
+pub use crate::tc3::sign_tc3_request;
+
+const UPLOAD_BODY_LIMIT_BYTES: usize = 512 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct CosAccountRow {
@@ -44,7 +85,7 @@ pub struct CosAccountRow {
 }
 
 impl CosAccountRow {
-    fn from_pg_row(row: &sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {
+    pub(crate) fn from_pg_row(row: &sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {
         Ok(Self {
             id: row.try_get("id")?,
             project_id: row.try_get("project_id")?,
@@ -119,7 +160,7 @@ pub struct CosBucketRow {
 }
 
 impl CosBucketRow {
-    fn from_pg_row(row: &sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {
+    pub(crate) fn from_pg_row(row: &sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {
         Ok(Self {
             id: row.try_get("id")?,
             project_id: row.try_get("project_id")?,
@@ -184,15 +225,11 @@ impl CosBucketRow {
         })
     }
 
-    fn cos_host(&self) -> String {
-        match self.endpoint_mode.as_str() {
-            "accelerate" => format!("{}.cos.accelerate.myqcloud.com", self.bucket_name),
-            "internal" => format!("{}.cos-internal.{}.myqcloud.com", self.bucket_name, self.region),
-            _ => format!("{}.cos.{}.myqcloud.com", self.bucket_name, self.region),
-        }
+    pub fn cos_host(&self) -> String {
+        build_cos_host(&self.bucket_name, &self.region, &self.endpoint_mode)
     }
 
-    fn full_key(&self, relative_path: &str, is_dir: bool) -> Result<String, String> {
+    pub fn full_key(&self, relative_path: &str, is_dir: bool) -> Result<String, String> {
         let clean_root = normalize_relative_path(&self.root_prefix, true)?;
         let clean_relative = normalize_relative_path(relative_path, true)?;
         let combined = match (clean_root.is_empty(), clean_relative.is_empty()) {
@@ -208,7 +245,7 @@ impl CosBucketRow {
         }
     }
 
-    fn relative_key(&self, full_key: &str) -> String {
+    pub fn relative_key(&self, full_key: &str) -> String {
         let clean_root = normalize_relative_path(&self.root_prefix, true).unwrap_or_default();
         let trimmed = full_key.trim_start_matches('/');
         if clean_root.is_empty() {
@@ -224,7 +261,7 @@ impl CosBucketRow {
         }
     }
 
-    fn build_urls(&self, relative_path: &str, is_dir: bool) -> Result<Value, String> {
+    pub fn build_urls(&self, relative_path: &str, is_dir: bool) -> Result<Value, String> {
         let target_key = self.full_key(relative_path, is_dir)?;
         let encoded = encode_cos_key(&target_key);
         let origin_url = if !self.custom_domain.trim().is_empty() {
@@ -277,7 +314,7 @@ pub struct CosPluginState {
 impl CosPluginState {
     pub fn new(pool: PgPool, host_url: String, internal_token: String) -> Self {
         let http_client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(60))
+            .timeout(Duration::from_secs(300))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -288,7 +325,10 @@ impl CosPluginState {
         }
     }
 
-    async fn encrypt_secret(&self, plaintext: &str) -> Result<String, (StatusCode, String)> {
+    pub(crate) async fn encrypt_secret(
+        &self,
+        plaintext: &str,
+    ) -> Result<String, (StatusCode, String)> {
         if plaintext.is_empty() {
             return Ok(String::new());
         }
@@ -337,7 +377,10 @@ impl CosPluginState {
             })
     }
 
-    async fn decrypt_secret(&self, ciphertext: &str) -> Result<String, (StatusCode, String)> {
+    pub(crate) async fn decrypt_secret(
+        &self,
+        ciphertext: &str,
+    ) -> Result<String, (StatusCode, String)> {
         if ciphertext.is_empty() {
             return Ok(String::new());
         }
@@ -386,7 +429,7 @@ impl CosPluginState {
             })
     }
 
-    async fn record_audit(
+    pub(crate) async fn record_audit(
         &self,
         bucket: &CosBucketRow,
         operator_id: Option<i64>,
@@ -425,16 +468,9 @@ impl CosPluginState {
     }
 }
 
-fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
+pub(crate) fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
     let text = message.into();
     (status, Json(json!({ "detail": text, "error": text }))).into_response()
-}
-
-fn caller_user_id(headers: &HeaderMap) -> Option<i64> {
-    headers
-        .get("x-tasknexus-user-id")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|text| text.trim().parse::<i64>().ok())
 }
 
 fn format_user_display_name(first_name: &str, username: &str, empty_label: &str) -> String {
@@ -469,201 +505,6 @@ fn format_user_avatar_url(user_id: Option<i64>, avatar_file: &str) -> String {
     }
 }
 
-pub fn mask_secret_id(secret_id: &str) -> String {
-    let value = secret_id.trim();
-    if value.chars().count() <= 8 {
-        return "*".repeat(value.chars().count());
-    }
-    let prefix: String = value.chars().take(6).collect();
-    let suffix: String = value
-        .chars()
-        .rev()
-        .take(4)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    format!("{prefix}****{suffix}")
-}
-
-fn ensure_https_prefix(domain: &str) -> String {
-    let cleaned = domain.trim().trim_end_matches('/');
-    if cleaned.starts_with("http://") || cleaned.starts_with("https://") {
-        cleaned.to_string()
-    } else {
-        format!("https://{cleaned}")
-    }
-}
-
-fn percent_encode(input: &str) -> String {
-    let mut output = String::with_capacity(input.len());
-    for byte in input.as_bytes() {
-        let unreserved = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
-        if unreserved {
-            output.push(*byte as char);
-        } else {
-            output.push_str(&format!("%{:02X}", byte));
-        }
-    }
-    output
-}
-
-fn encode_cos_key(object_key: &str) -> String {
-    let trailing_slash = object_key.ends_with('/') && object_key.len() > 1;
-    let encoded = object_key
-        .split('/')
-        .filter(|segment| !segment.is_empty())
-        .map(percent_encode)
-        .collect::<Vec<_>>()
-        .join("/");
-    if trailing_slash && !encoded.is_empty() {
-        format!("{encoded}/")
-    } else {
-        encoded
-    }
-}
-
-pub fn normalize_relative_path(raw_path: &str, allow_root: bool) -> Result<String, String> {
-    if raw_path.contains('\0') {
-        return Err("对象路径包含非法段（不允许包含 .. 或空字节）。".to_string());
-    }
-    let replaced = raw_path.trim().replace('\\', "/");
-    let mut segments = Vec::new();
-    for segment in replaced.split('/') {
-        if segment.is_empty() || segment == "." {
-            continue;
-        }
-        if segment == ".." {
-            return Err("对象路径包含非法段（不允许包含 .. 或空字节）。".to_string());
-        }
-        segments.push(segment);
-    }
-    let normalized = segments.join("/");
-    if normalized.is_empty() && !allow_root {
-        return Err("对象路径不能为空。".to_string());
-    }
-    Ok(normalized)
-}
-
-pub fn build_cos_object_url(
-    bucket: &str,
-    region: &str,
-    object_key: &str,
-) -> Result<String, String> {
-    let clean_bucket = bucket.trim();
-    let clean_region = region.trim();
-    let clean_key = normalize_relative_path(object_key, false)?;
-    if clean_bucket.is_empty() {
-        return Err("COS 存储桶名称不能为空".to_string());
-    }
-    if clean_region.is_empty() {
-        return Err("COS 地域标识不能为空".to_string());
-    }
-    let encoded = encode_cos_key(&clean_key);
-    Ok(format!(
-        "https://{clean_bucket}.cos.{clean_region}.myqcloud.com/{encoded}"
-    ))
-}
-
-pub fn sign_request_digest(
-    secret_key: &str,
-    key_time: &str,
-    canonical_request: &str,
-) -> Result<String, String> {
-    if secret_key.is_empty() {
-        return Err("COS 签名密钥不能为空".to_string());
-    }
-    if key_time.trim().is_empty() {
-        return Err("签名有效时间窗口不能为空".to_string());
-    }
-    let mut key_mac = HmacSha256::new_from_slice(secret_key.as_bytes())
-        .map_err(|error| format!("初始化签名密钥失败：{error}"))?;
-    key_mac.update(key_time.as_bytes());
-    let sign_key = hex::encode(key_mac.finalize().into_bytes());
-
-    let mut request_mac = HmacSha256::new_from_slice(sign_key.as_bytes())
-        .map_err(|error| format!("初始化请求签名失败：{error}"))?;
-    request_mac.update(canonical_request.as_bytes());
-    Ok(hex::encode(request_mac.finalize().into_bytes()))
-}
-
-pub fn build_cos_v5_authorization(
-    secret_id: &str,
-    secret_key: &str,
-    method: &str,
-    uri_pathname: &str,
-    query_params: &BTreeMap<String, String>,
-    signed_headers: &BTreeMap<String, String>,
-    expires_seconds: i64,
-) -> Result<(String, String, String, String, String), String> {
-    if secret_key.is_empty() {
-        return Err("COS 签名密钥不能为空".to_string());
-    }
-    let now = Utc::now().timestamp();
-    let end = now + expires_seconds.clamp(60, 2_592_000);
-    let key_time = format!("{now};{end}");
-
-    let mut sign_key_mac = HmacSha1::new_from_slice(secret_key.as_bytes())
-        .map_err(|error| format!("初始化 COS 签名密钥失败：{error}"))?;
-    sign_key_mac.update(key_time.as_bytes());
-    let sign_key = hex::encode(sign_key_mac.finalize().into_bytes());
-
-    let mut encoded_params = BTreeMap::new();
-    for (key, value) in query_params {
-        encoded_params.insert(percent_encode(&key.to_ascii_lowercase()), percent_encode(value));
-    }
-    let url_param_list = encoded_params
-        .keys()
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(";");
-    let http_parameters = encoded_params
-        .iter()
-        .map(|(key, value)| format!("{key}={value}"))
-        .collect::<Vec<_>>()
-        .join("&");
-
-    let mut encoded_headers = BTreeMap::new();
-    for (key, value) in signed_headers {
-        encoded_headers.insert(
-            percent_encode(&key.to_ascii_lowercase()),
-            percent_encode(value.trim()),
-        );
-    }
-    let header_list = encoded_headers
-        .keys()
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(";");
-    let http_headers = encoded_headers
-        .iter()
-        .map(|(key, value)| format!("{key}={value}"))
-        .collect::<Vec<_>>()
-        .join("&");
-
-    let http_string = format!(
-        "{}\n{}\n{}\n{}\n",
-        method.to_ascii_lowercase(),
-        uri_pathname,
-        http_parameters,
-        http_headers
-    );
-    let mut sha1_hasher = Sha1::new();
-    sha1_hasher.update(http_string.as_bytes());
-    let http_string_sha1 = hex::encode(sha1_hasher.finalize());
-    let string_to_sign = format!("sha1\n{key_time}\n{http_string_sha1}\n");
-
-    let mut sig_mac = HmacSha1::new_from_slice(sign_key.as_bytes())
-        .map_err(|error| format!("计算 COS 请求签名失败：{error}"))?;
-    sig_mac.update(string_to_sign.as_bytes());
-    let signature = hex::encode(sig_mac.finalize().into_bytes());
-
-    let authorization = format!(
-        "q-sign-algorithm=sha1&q-ak={secret_id}&q-sign-time={key_time}&q-key-time={key_time}&q-header-list={header_list}&q-url-param-list={url_param_list}&q-signature={signature}"
-    );
-    Ok((authorization, key_time, header_list, url_param_list, signature))
-}
-
 pub fn build_presigned_url_with_key(
     secret_id: &str,
     secret_key: &str,
@@ -695,13 +536,25 @@ pub fn build_presigned_url_with_key(
         expires_seconds,
     )?;
     let mut extra_query = String::new();
-    for (key, value) in &query_params {
-        extra_query.push_str(&format!("&{}={}", percent_encode(key), percent_encode(value)));
+    for (param_key, param_value) in &query_params {
+        extra_query.push_str(&format!(
+            "&{}={}",
+            percent_encode(param_key),
+            percent_encode(param_value)
+        ));
     }
     Ok(format!("https://{host}/{encoded_key}?{authorization}{extra_query}"))
 }
 
-async fn fetch_account_by_id(
+async fn authenticate_http_request(
+    state: &CosPluginState,
+    headers: &HeaderMap,
+) -> Result<CallerContext, (StatusCode, String)> {
+    verify_proxy_token_if_configured(headers, &state.internal_token)?;
+    resolve_authenticated_caller(&state.pool, headers).await
+}
+
+pub(crate) async fn fetch_account_by_id(
     pool: &PgPool,
     account_id: i64,
 ) -> Result<CosAccountRow, (StatusCode, String)> {
@@ -720,7 +573,12 @@ async fn fetch_account_by_id(
     .bind(account_id)
     .fetch_optional(pool)
     .await
-    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("查询腾讯云账号失败：{error}")))?
+    .map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询腾讯云账号失败：{error}"),
+        )
+    })?
     .ok_or_else(|| (StatusCode::NOT_FOUND, "腾讯云账号配置不存在。".to_string()))?;
     CosAccountRow::from_pg_row(&row).map_err(|error| {
         (
@@ -730,7 +588,7 @@ async fn fetch_account_by_id(
     })
 }
 
-async fn fetch_bucket_by_id(
+pub(crate) async fn fetch_bucket_by_id(
     pool: &PgPool,
     bucket_id: i64,
 ) -> Result<CosBucketRow, (StatusCode, String)> {
@@ -754,8 +612,13 @@ async fn fetch_bucket_by_id(
     .bind(bucket_id)
     .fetch_optional(pool)
     .await
-    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("查询 COS 存储桶失败：{error}")))?
-    .ok_or_else(|| (StatusCode::NOT_FOUND, "COS 存储桶不存在。".to_string()))?;
+    .map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询 COS 存储桶失败：{error}"),
+        )
+    })?
+    .ok_or_else(|| (StatusCode::NOT_FOUND, "存储桶配置不存在。".to_string()))?;
     CosBucketRow::from_pg_row(&row).map_err(|error| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -764,99 +627,314 @@ async fn fetch_bucket_by_id(
     })
 }
 
-async fn fetch_bucket_by_reference(
+async fn resolve_bucket_by_id_for_caller(
     pool: &PgPool,
-    bucket_id: Option<i64>,
-    bucket_slug: Option<&str>,
+    bucket_id: i64,
+    caller: &CallerContext,
+    action: &str,
 ) -> Result<CosBucketRow, (StatusCode, String)> {
-    if let Some(id) = bucket_id {
-        return fetch_bucket_by_id(pool, id).await;
-    }
-    let cleaned_slug = bucket_slug.unwrap_or("").trim();
-    let row = if !cleaned_slug.is_empty() {
-        sqlx::query(
-            "SELECT b.id::bigint AS id,
-                    b.project_id::bigint AS project_id,
-                    COALESCE(p.name, '') AS project_name,
-                    b.account_id::bigint AS account_id,
-                    COALESCE(a.name, '') AS account_name,
-                    a.project_id::bigint AS account_project_id,
-                    b.name, b.slug, b.bucket_name, b.region, b.endpoint_mode, b.root_prefix,
-                    b.custom_domain, b.cdn_domain, b.cdn_refresh_enabled, b.default_acl,
-                    b.default_storage_class, b.default_cache_control, b.allow_write, b.allow_delete,
-                    b.enable_sts_direct_upload, b.sts_max_duration_seconds, b.is_default, b.enabled,
-                    b.description, b.created_at, b.updated_at
-             FROM public.tencent_cos_cosbucket b
-             LEFT JOIN public.projects_project p ON p.id = b.project_id
-             LEFT JOIN public.tencent_cos_cosaccount a ON a.id = b.account_id
-             WHERE b.slug = $1 AND b.enabled = TRUE
-             LIMIT 1",
-        )
-        .bind(cleaned_slug)
-        .fetch_optional(pool)
-        .await
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("查询 COS 存储桶失败：{error}")))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, format!("未找到已启用的 COS 存储桶：{cleaned_slug}")))?
-    } else {
-        sqlx::query(
-            "SELECT b.id::bigint AS id,
-                    b.project_id::bigint AS project_id,
-                    COALESCE(p.name, '') AS project_name,
-                    b.account_id::bigint AS account_id,
-                    COALESCE(a.name, '') AS account_name,
-                    a.project_id::bigint AS account_project_id,
-                    b.name, b.slug, b.bucket_name, b.region, b.endpoint_mode, b.root_prefix,
-                    b.custom_domain, b.cdn_domain, b.cdn_refresh_enabled, b.default_acl,
-                    b.default_storage_class, b.default_cache_control, b.allow_write, b.allow_delete,
-                    b.enable_sts_direct_upload, b.sts_max_duration_seconds, b.is_default, b.enabled,
-                    b.description, b.created_at, b.updated_at
-             FROM public.tencent_cos_cosbucket b
-             LEFT JOIN public.projects_project p ON p.id = b.project_id
-             LEFT JOIN public.tencent_cos_cosaccount a ON a.id = b.account_id
-             WHERE b.enabled = TRUE
-             ORDER BY b.is_default DESC, b.id ASC
-             LIMIT 1",
-        )
-        .fetch_optional(pool)
-        .await
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, format!("查询默认 COS 存储桶失败：{error}")))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "尚未配置可用的 COS 存储桶。".to_string()))?
-    };
-    CosBucketRow::from_pg_row(&row).map_err(|error| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("解析 COS 存储桶记录失败：{error}"),
-        )
-    })
+    let bucket = fetch_bucket_by_id(pool, bucket_id).await?;
+    check_cos_permission(pool, caller, action, bucket.project_id).await?;
+    Ok(bucket)
 }
 
-fn extract_xml_blocks(xml: &str, tag: &str) -> Vec<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let mut results = Vec::new();
-    let mut rest = xml;
-    while let Some(start) = rest.find(&open) {
-        let after_open = &rest[start + open.len()..];
-        if let Some(end) = after_open.find(&close) {
-            results.push(after_open[..end].to_string());
-            rest = &after_open[end + close.len()..];
-        } else {
-            break;
+const ENABLED_BUCKET_SELECT: &str = "SELECT b.id::bigint AS id,
+        b.project_id::bigint AS project_id,
+        COALESCE(p.name, '') AS project_name,
+        b.account_id::bigint AS account_id,
+        COALESCE(a.name, '') AS account_name,
+        a.project_id::bigint AS account_project_id,
+        b.name, b.slug, b.bucket_name, b.region, b.endpoint_mode, b.root_prefix,
+        b.custom_domain, b.cdn_domain, b.cdn_refresh_enabled, b.default_acl,
+        b.default_storage_class, b.default_cache_control, b.allow_write, b.allow_delete,
+        b.enable_sts_direct_upload, b.sts_max_duration_seconds, b.is_default, b.enabled,
+        b.description, b.created_at, b.updated_at
+ FROM public.tencent_cos_cosbucket b
+ INNER JOIN public.tencent_cos_cosaccount a ON a.id = b.account_id
+ LEFT JOIN public.projects_project p ON p.id = b.project_id
+ WHERE b.enabled = TRUE AND a.enabled = TRUE";
+
+async fn fetch_optional_enabled_bucket(
+    pool: &PgPool,
+    condition_sql: &str,
+    bind_text: Option<&str>,
+    bind_i64: Option<i64>,
+) -> Result<Option<CosBucketRow>, (StatusCode, String)> {
+    let query_sql = format!("{ENABLED_BUCKET_SELECT} {condition_sql} LIMIT 1");
+    let mut query = sqlx::query(&query_sql);
+    if let Some(value) = bind_i64 {
+        query = query.bind(value);
+    }
+    if let Some(value) = bind_text {
+        query = query.bind(value);
+    }
+    let row = query.fetch_optional(pool).await.map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询已启用 COS 存储桶失败：{error}"),
+        )
+    })?;
+    match row {
+        Some(record) => CosBucketRow::from_pg_row(&record).map(Some).map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("解析 COS 存储桶记录失败：{error}"),
+            )
+        }),
+        None => Ok(None),
+    }
+}
+
+pub(crate) async fn resolve_enabled_bucket(
+    pool: &PgPool,
+    bucket_reference: &str,
+    project_id: Option<i64>,
+    caller: Option<&CallerContext>,
+    action: &str,
+) -> Result<CosBucketRow, (StatusCode, String)> {
+    let reference = bucket_reference.trim();
+    let mut resolved: Option<CosBucketRow> = None;
+
+    if !reference.is_empty() {
+        if let Ok(parsed_id) = reference.parse::<i64>() {
+            resolved =
+                fetch_optional_enabled_bucket(pool, "AND b.id = $1", None, Some(parsed_id)).await?;
+        }
+        if resolved.is_none() {
+            if let Some(target_project_id) = project_id {
+                resolved = fetch_optional_enabled_bucket(
+                    pool,
+                    "AND b.project_id = $1 AND b.slug = $2",
+                    Some(reference),
+                    Some(target_project_id),
+                )
+                .await?;
+            }
+        }
+        if resolved.is_none() {
+            resolved = fetch_optional_enabled_bucket(
+                pool,
+                "AND b.project_id IS NULL AND b.slug = $1",
+                Some(reference),
+                None,
+            )
+            .await?;
+        }
+        if resolved.is_none() {
+            resolved = fetch_optional_enabled_bucket(
+                pool,
+                "AND b.bucket_name = $1",
+                Some(reference),
+                None,
+            )
+            .await?;
+        }
+    } else {
+        if let Some(target_project_id) = project_id {
+            let binding = load_project_cos_binding(pool, target_project_id).await?;
+            if let Some(default_id) = binding.default_bucket_id {
+                resolved =
+                    fetch_optional_enabled_bucket(pool, "AND b.id = $1", None, Some(default_id))
+                        .await?;
+            }
+            if resolved.is_none() {
+                resolved = fetch_optional_enabled_bucket(
+                    pool,
+                    "AND b.project_id = $1 AND b.is_default = TRUE ORDER BY b.id ASC",
+                    None,
+                    Some(target_project_id),
+                )
+                .await?;
+            }
+            if resolved.is_none() {
+                resolved = fetch_optional_enabled_bucket(
+                    pool,
+                    "AND b.project_id = $1 ORDER BY b.id ASC",
+                    None,
+                    Some(target_project_id),
+                )
+                .await?;
+            }
+        }
+        if resolved.is_none() {
+            resolved = fetch_optional_enabled_bucket(
+                pool,
+                "AND b.project_id IS NULL AND b.is_default = TRUE ORDER BY b.id ASC",
+                None,
+                None,
+            )
+            .await?;
+        }
+        if resolved.is_none() {
+            resolved = fetch_optional_enabled_bucket(
+                pool,
+                "AND b.project_id IS NULL ORDER BY b.id ASC",
+                None,
+                None,
+            )
+            .await?;
+        }
+        if resolved.is_none() {
+            resolved = fetch_optional_enabled_bucket(pool, "ORDER BY b.id ASC", None, None).await?;
         }
     }
-    results
+
+    let bucket = resolved.ok_or_else(|| {
+        if reference.is_empty() {
+            (
+                StatusCode::NOT_FOUND,
+                "尚未配置可用的腾讯云 COS 存储桶，请先在腾讯云 COS 设置中添加。".to_string(),
+            )
+        } else {
+            (
+                StatusCode::NOT_FOUND,
+                format!("存储桶不存在或未启用：{reference}"),
+            )
+        }
+    })?;
+
+    if let (Some(target_project_id), Some(bucket_project_id)) = (project_id, bucket.project_id) {
+        if target_project_id != bucket_project_id {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "不允许跨项目访问其他项目的专属存储桶。".to_string(),
+            ));
+        }
+    }
+    if let Some(target_project_id) = project_id {
+        if bucket.project_id.is_none() {
+            let binding = load_project_cos_binding(pool, target_project_id).await?;
+            if !binding.allowed_global_bucket_ids.is_empty()
+                && !binding.allowed_global_bucket_ids.contains(&bucket.id)
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("当前项目未授权访问全局存储桶「{}」。", bucket.name),
+                ));
+            }
+        }
+    }
+    if let Some(user) = caller {
+        if !action.is_empty() {
+            check_cos_permission(pool, user, action, bucket.project_id).await?;
+        }
+    }
+    Ok(bucket)
 }
 
-fn extract_xml_tag(xml: &str, tag: &str) -> String {
-    extract_xml_blocks(xml, tag)
-        .into_iter()
-        .next()
-        .unwrap_or_default()
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+pub(crate) async fn fetch_visible_buckets_for_caller(
+    pool: &PgPool,
+    caller: &CallerContext,
+    project_id: Option<i64>,
+    include_disabled: bool,
+    scope_filter: &str,
+) -> Result<Vec<CosBucketRow>, (StatusCode, String)> {
+    let rows = if let Some(target_project_id) = project_id {
+        ensure_project_exists(pool, target_project_id).await?;
+        check_cos_permission(pool, caller, PERMISSION_VIEW, Some(target_project_id)).await?;
+        let binding = load_project_cos_binding(pool, target_project_id).await?;
+        let allowed_global_ids = binding.allowed_global_bucket_ids;
+        let has_allowed_list = !allowed_global_ids.is_empty();
+        sqlx::query(
+            "SELECT b.id::bigint AS id,
+                    b.project_id::bigint AS project_id,
+                    COALESCE(p.name, '') AS project_name,
+                    b.account_id::bigint AS account_id,
+                    COALESCE(a.name, '') AS account_name,
+                    a.project_id::bigint AS account_project_id,
+                    b.name, b.slug, b.bucket_name, b.region, b.endpoint_mode, b.root_prefix,
+                    b.custom_domain, b.cdn_domain, b.cdn_refresh_enabled, b.default_acl,
+                    b.default_storage_class, b.default_cache_control, b.allow_write, b.allow_delete,
+                    b.enable_sts_direct_upload, b.sts_max_duration_seconds, b.is_default, b.enabled,
+                    b.description, b.created_at, b.updated_at
+             FROM public.tencent_cos_cosbucket b
+             LEFT JOIN public.projects_project p ON p.id = b.project_id
+             INNER JOIN public.tencent_cos_cosaccount a ON a.id = b.account_id
+             WHERE ($1::bool OR (b.enabled = TRUE AND a.enabled = TRUE))
+               AND (
+                   b.project_id = $2
+                   OR (b.project_id IS NULL AND (NOT $3::bool OR b.id = ANY($4)))
+               )
+               AND ($5::text = '' OR ($5 = 'global' AND b.project_id IS NULL) OR ($5 = 'project' AND b.project_id IS NOT NULL))
+             ORDER BY b.is_default DESC, b.project_id ASC NULLS LAST, b.name ASC, b.id ASC",
+        )
+        .bind(include_disabled)
+        .bind(target_project_id)
+        .bind(has_allowed_list)
+        .bind(&allowed_global_ids)
+        .bind(scope_filter)
+        .fetch_all(pool)
+        .await
+    } else if has_cos_permission(pool, caller, PERMISSION_MANAGE, None).await? {
+        sqlx::query(
+            "SELECT b.id::bigint AS id,
+                    b.project_id::bigint AS project_id,
+                    COALESCE(p.name, '') AS project_name,
+                    b.account_id::bigint AS account_id,
+                    COALESCE(a.name, '') AS account_name,
+                    a.project_id::bigint AS account_project_id,
+                    b.name, b.slug, b.bucket_name, b.region, b.endpoint_mode, b.root_prefix,
+                    b.custom_domain, b.cdn_domain, b.cdn_refresh_enabled, b.default_acl,
+                    b.default_storage_class, b.default_cache_control, b.allow_write, b.allow_delete,
+                    b.enable_sts_direct_upload, b.sts_max_duration_seconds, b.is_default, b.enabled,
+                    b.description, b.created_at, b.updated_at
+             FROM public.tencent_cos_cosbucket b
+             LEFT JOIN public.projects_project p ON p.id = b.project_id
+             INNER JOIN public.tencent_cos_cosaccount a ON a.id = b.account_id
+             WHERE ($1::bool OR (b.enabled = TRUE AND a.enabled = TRUE))
+               AND ($2::text = '' OR ($2 = 'global' AND b.project_id IS NULL) OR ($2 = 'project' AND b.project_id IS NOT NULL))
+             ORDER BY b.is_default DESC, b.project_id ASC NULLS LAST, b.name ASC, b.id ASC",
+        )
+        .bind(include_disabled)
+        .bind(scope_filter)
+        .fetch_all(pool)
+        .await
+    } else {
+        let project_ids = get_user_accessible_project_ids(pool, caller).await?;
+        sqlx::query(
+            "SELECT b.id::bigint AS id,
+                    b.project_id::bigint AS project_id,
+                    COALESCE(p.name, '') AS project_name,
+                    b.account_id::bigint AS account_id,
+                    COALESCE(a.name, '') AS account_name,
+                    a.project_id::bigint AS account_project_id,
+                    b.name, b.slug, b.bucket_name, b.region, b.endpoint_mode, b.root_prefix,
+                    b.custom_domain, b.cdn_domain, b.cdn_refresh_enabled, b.default_acl,
+                    b.default_storage_class, b.default_cache_control, b.allow_write, b.allow_delete,
+                    b.enable_sts_direct_upload, b.sts_max_duration_seconds, b.is_default, b.enabled,
+                    b.description, b.created_at, b.updated_at
+             FROM public.tencent_cos_cosbucket b
+             LEFT JOIN public.projects_project p ON p.id = b.project_id
+             INNER JOIN public.tencent_cos_cosaccount a ON a.id = b.account_id
+             WHERE ($1::bool OR (b.enabled = TRUE AND a.enabled = TRUE))
+               AND (b.project_id IS NULL OR b.project_id = ANY($2))
+               AND ($3::text = '' OR ($3 = 'global' AND b.project_id IS NULL) OR ($3 = 'project' AND b.project_id IS NOT NULL))
+             ORDER BY b.is_default DESC, b.project_id ASC NULLS LAST, b.name ASC, b.id ASC",
+        )
+        .bind(include_disabled)
+        .bind(&project_ids)
+        .bind(scope_filter)
+        .fetch_all(pool)
+        .await
+    }
+    .map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询 COS 存储桶列表失败：{error}"),
+        )
+    })?;
+
+    let mut buckets = Vec::with_capacity(rows.len());
+    for row in rows {
+        let bucket = CosBucketRow::from_pg_row(&row).map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("解析 COS 存储桶列表失败：{error}"),
+            )
+        })?;
+        buckets.push(bucket);
+    }
+    Ok(buckets)
 }
 
 pub fn build_router(state: Arc<CosPluginState>) -> Router {
@@ -874,6 +952,15 @@ pub fn build_router(state: Arc<CosPluginState>) -> Router {
             post(internal_call_service),
         )
         .route(
+            "/_internal/cleanup/providers",
+            get(internal_cleanup_providers),
+        )
+        .route(
+            "/_internal/cleanup/preview",
+            post(internal_cleanup_preview),
+        )
+        .route("/_internal/cleanup/run", post(internal_cleanup_run))
+        .route(
             "/api/tencent-cos/accounts",
             get(list_accounts).post(create_account),
         )
@@ -884,7 +971,10 @@ pub fn build_router(state: Arc<CosPluginState>) -> Router {
                 .patch(update_account)
                 .delete(delete_account),
         )
-        .route("/api/tencent-cos/accounts/{account_id}/test", post(test_account))
+        .route(
+            "/api/tencent-cos/accounts/{account_id}/test",
+            post(test_account),
+        )
         .route(
             "/api/tencent-cos/accounts/{account_id}/remote-buckets",
             get(list_remote_buckets),
@@ -900,7 +990,10 @@ pub fn build_router(state: Arc<CosPluginState>) -> Router {
                 .patch(update_bucket)
                 .delete(delete_bucket),
         )
-        .route("/api/tencent-cos/buckets/{bucket_id}/test", post(test_bucket))
+        .route(
+            "/api/tencent-cos/buckets/{bucket_id}/test",
+            post(test_bucket),
+        )
         .route(
             "/api/tencent-cos/buckets/{bucket_id}/cors",
             get(get_cors).put(put_cors),
@@ -931,7 +1024,7 @@ pub fn build_router(state: Arc<CosPluginState>) -> Router {
         )
         .route(
             "/api/tencent-cos/buckets/{bucket_id}/objects/upload",
-            post(upload_object),
+            post(upload_object).layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT_BYTES)),
         )
         .route(
             "/api/tencent-cos/buckets/{bucket_id}/objects/download",
@@ -972,24 +1065,6 @@ pub fn build_service(state: Arc<CosPluginState>) -> NormalizePath<Router> {
     NormalizePathLayer::trim_trailing_slash().layer(build_router(state))
 }
 
-async fn internal_health() -> Json<Value> {
-    Json(json!({
-        "ok": true,
-        "plugin_id": "tencent_cos",
-        "version": env!("CARGO_PKG_VERSION")
-    }))
-}
-
-async fn internal_manifest() -> Json<Value> {
-    let manifest: Value = serde_json::from_str(include_str!("../plugin.json"))
-        .unwrap_or_else(|_| json!({ "id": "tencent_cos" }));
-    Json(manifest)
-}
-
-async fn internal_hook() -> Json<Value> {
-    Json(json!({ "ok": true }))
-}
-
 #[derive(Deserialize, Default)]
 struct ScopeListQuery {
     project_id: Option<i64>,
@@ -999,34 +1074,107 @@ struct ScopeListQuery {
 
 async fn list_accounts(
     State(state): State<Arc<CosPluginState>>,
+    headers: HeaderMap,
     Query(query): Query<ScopeListQuery>,
 ) -> Response {
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
+        Err((status, message)) => return error_response(status, message),
+    };
     let include_disabled = matches!(
-        query.include_disabled.as_deref().unwrap_or("").to_ascii_lowercase().as_str(),
+        query
+            .include_disabled
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
         "1" | "true"
     );
     let scope_filter = query.scope.as_deref().unwrap_or("").trim();
-    let rows = match sqlx::query(
-        "SELECT a.id::bigint AS id,
-                a.project_id::bigint AS project_id,
-                COALESCE(p.name, '') AS project_name,
-                a.name, a.slug, a.app_id, a.secret_id, a.encrypted_secret_key,
-                a.default_region, a.sts_endpoint, a.enabled, a.description,
-                (SELECT COUNT(*)::bigint FROM public.tencent_cos_cosbucket b WHERE b.account_id = a.id) AS bucket_count,
-                a.created_at, a.updated_at
-         FROM public.tencent_cos_cosaccount a
-         LEFT JOIN public.projects_project p ON p.id = a.project_id
-         WHERE ($1::bool OR a.enabled = TRUE)
-           AND ($2::bigint IS NULL OR a.project_id IS NULL OR a.project_id = $2)
-           AND ($3::text = '' OR ($3 = 'global' AND a.project_id IS NULL) OR ($3 = 'project' AND a.project_id IS NOT NULL))
-         ORDER BY a.project_id ASC NULLS LAST, a.name ASC, a.id ASC",
-    )
-    .bind(include_disabled)
-    .bind(query.project_id)
-    .bind(scope_filter)
-    .fetch_all(&state.pool)
-    .await
-    {
+
+    let rows = if let Some(target_project_id) = query.project_id {
+        if let Err((status, message)) = ensure_project_exists(&state.pool, target_project_id).await {
+            return error_response(status, message);
+        }
+        if let Err((status, message)) =
+            check_cos_permission(&state.pool, &caller, PERMISSION_VIEW, Some(target_project_id))
+                .await
+        {
+            return error_response(status, message);
+        }
+        sqlx::query(
+            "SELECT a.id::bigint AS id,
+                    a.project_id::bigint AS project_id,
+                    COALESCE(p.name, '') AS project_name,
+                    a.name, a.slug, a.app_id, a.secret_id, a.encrypted_secret_key,
+                    a.default_region, a.sts_endpoint, a.enabled, a.description,
+                    (SELECT COUNT(*)::bigint FROM public.tencent_cos_cosbucket b WHERE b.account_id = a.id) AS bucket_count,
+                    a.created_at, a.updated_at
+             FROM public.tencent_cos_cosaccount a
+             LEFT JOIN public.projects_project p ON p.id = a.project_id
+             WHERE ($1::bool OR a.enabled = TRUE)
+               AND (a.project_id IS NULL OR a.project_id = $2)
+               AND ($3::text = '' OR ($3 = 'global' AND a.project_id IS NULL) OR ($3 = 'project' AND a.project_id IS NOT NULL))
+             ORDER BY a.project_id ASC NULLS LAST, a.name ASC, a.id ASC",
+        )
+        .bind(include_disabled)
+        .bind(target_project_id)
+        .bind(scope_filter)
+        .fetch_all(&state.pool)
+        .await
+    } else {
+        let is_manager = match has_cos_permission(&state.pool, &caller, PERMISSION_MANAGE, None).await {
+            Ok(flag) => flag,
+            Err((status, message)) => return error_response(status, message),
+        };
+        if is_manager {
+            sqlx::query(
+                "SELECT a.id::bigint AS id,
+                        a.project_id::bigint AS project_id,
+                        COALESCE(p.name, '') AS project_name,
+                        a.name, a.slug, a.app_id, a.secret_id, a.encrypted_secret_key,
+                        a.default_region, a.sts_endpoint, a.enabled, a.description,
+                        (SELECT COUNT(*)::bigint FROM public.tencent_cos_cosbucket b WHERE b.account_id = a.id) AS bucket_count,
+                        a.created_at, a.updated_at
+                 FROM public.tencent_cos_cosaccount a
+                 LEFT JOIN public.projects_project p ON p.id = a.project_id
+                 WHERE ($1::bool OR a.enabled = TRUE)
+                   AND ($2::text = '' OR ($2 = 'global' AND a.project_id IS NULL) OR ($2 = 'project' AND a.project_id IS NOT NULL))
+                 ORDER BY a.project_id ASC NULLS LAST, a.name ASC, a.id ASC",
+            )
+            .bind(include_disabled)
+            .bind(scope_filter)
+            .fetch_all(&state.pool)
+            .await
+        } else {
+            let project_ids = match get_user_accessible_project_ids(&state.pool, &caller).await {
+                Ok(ids) => ids,
+                Err((status, message)) => return error_response(status, message),
+            };
+            sqlx::query(
+                "SELECT a.id::bigint AS id,
+                        a.project_id::bigint AS project_id,
+                        COALESCE(p.name, '') AS project_name,
+                        a.name, a.slug, a.app_id, a.secret_id, a.encrypted_secret_key,
+                        a.default_region, a.sts_endpoint, a.enabled, a.description,
+                        (SELECT COUNT(*)::bigint FROM public.tencent_cos_cosbucket b WHERE b.account_id = a.id) AS bucket_count,
+                        a.created_at, a.updated_at
+                 FROM public.tencent_cos_cosaccount a
+                 LEFT JOIN public.projects_project p ON p.id = a.project_id
+                 WHERE ($1::bool OR a.enabled = TRUE)
+                   AND (a.project_id IS NULL OR a.project_id = ANY($2))
+                   AND ($3::text = '' OR ($3 = 'global' AND a.project_id IS NULL) OR ($3 = 'project' AND a.project_id IS NOT NULL))
+                 ORDER BY a.project_id ASC NULLS LAST, a.name ASC, a.id ASC",
+            )
+            .bind(include_disabled)
+            .bind(&project_ids)
+            .bind(scope_filter)
+            .fetch_all(&state.pool)
+            .await
+        }
+    };
+
+    let rows = match rows {
         Ok(items) => items,
         Err(error) => {
             return error_response(
@@ -1052,12 +1200,23 @@ async fn list_accounts(
 
 async fn get_account(
     State(state): State<Arc<CosPluginState>>,
+    headers: HeaderMap,
     Path(account_id): Path<i64>,
 ) -> Response {
-    match fetch_account_by_id(&state.pool, account_id).await {
-        Ok(account) => Json(account.to_api_json()).into_response(),
-        Err((status, message)) => error_response(status, message),
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let account = match fetch_account_by_id(&state.pool, account_id).await {
+        Ok(record) => record,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        check_cos_permission(&state.pool, &caller, PERMISSION_VIEW, account.project_id).await
+    {
+        return error_response(status, message);
     }
+    Json(account.to_api_json()).into_response()
 }
 
 #[derive(Deserialize)]
@@ -1088,11 +1247,59 @@ fn default_true() -> bool {
     true
 }
 
+async fn ensure_account_slug_unique(
+    pool: &PgPool,
+    project_id: Option<i64>,
+    slug: &str,
+    exclude_account_id: Option<i64>,
+) -> Result<(), (StatusCode, String)> {
+    let duplicate: Option<i64> = sqlx::query_scalar(
+        "SELECT id::bigint
+         FROM public.tencent_cos_cosaccount
+         WHERE project_id IS NOT DISTINCT FROM $1
+           AND slug = $2
+           AND ($3::bigint IS NULL OR id <> $3)
+         LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(slug)
+    .bind(exclude_account_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("校验腾讯云账号标识唯一性失败：{error}"),
+        )
+    })?;
+    if duplicate.is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("同一作用域下已存在标识为 {slug} 的腾讯云账号。"),
+        ));
+    }
+    Ok(())
+}
+
 async fn create_account(
     State(state): State<Arc<CosPluginState>>,
     headers: HeaderMap,
     Json(payload): Json<CreateAccountPayload>,
 ) -> Response {
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Some(target_project_id) = payload.project {
+        if let Err((status, message)) = ensure_project_exists(&state.pool, target_project_id).await {
+            return error_response(status, message);
+        }
+    }
+    if let Err((status, message)) =
+        check_cos_permission(&state.pool, &caller, PERMISSION_MANAGE, payload.project).await
+    {
+        return error_response(status, message);
+    }
     if payload.secret_key.trim().is_empty() {
         return error_response(
             StatusCode::BAD_REQUEST,
@@ -1104,6 +1311,11 @@ async fn create_account(
     } else {
         payload.slug.trim().to_string()
     };
+    if let Err((status, message)) =
+        ensure_account_slug_unique(&state.pool, payload.project, &slug, None).await
+    {
+        return error_response(status, message);
+    }
     let encrypted_secret_key = match state.encrypt_secret(payload.secret_key.trim()).await {
         Ok(value) => value,
         Err((status, message)) => return error_response(status, message),
@@ -1125,7 +1337,7 @@ async fn create_account(
     .bind(payload.sts_endpoint.trim())
     .bind(payload.enabled)
     .bind(&payload.description)
-    .bind(caller_user_id(&headers))
+    .bind(caller.user_id)
     .fetch_one(&state.pool)
     .await
     {
@@ -1145,13 +1357,23 @@ async fn create_account(
 
 async fn update_account(
     State(state): State<Arc<CosPluginState>>,
+    headers: HeaderMap,
     Path(account_id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
+        Err((status, message)) => return error_response(status, message),
+    };
     let existing = match fetch_account_by_id(&state.pool, account_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
+    if let Err((status, message)) =
+        check_cos_permission(&state.pool, &caller, PERMISSION_MANAGE, existing.project_id).await
+    {
+        return error_response(status, message);
+    }
     let name = payload
         .get("name")
         .and_then(Value::as_str)
@@ -1162,6 +1384,11 @@ async fn update_account(
         .and_then(Value::as_str)
         .map(|value| value.trim().to_string())
         .unwrap_or(existing.slug);
+    if let Err((status, message)) =
+        ensure_account_slug_unique(&state.pool, existing.project_id, &slug, Some(account_id)).await
+    {
+        return error_response(status, message);
+    }
     let app_id = payload
         .get("app_id")
         .and_then(Value::as_str)
@@ -1233,12 +1460,22 @@ async fn update_account(
 
 async fn delete_account(
     State(state): State<Arc<CosPluginState>>,
+    headers: HeaderMap,
     Path(account_id): Path<i64>,
 ) -> Response {
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
+        Err((status, message)) => return error_response(status, message),
+    };
     let account = match fetch_account_by_id(&state.pool, account_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
+    if let Err((status, message)) =
+        check_cos_permission(&state.pool, &caller, PERMISSION_MANAGE, account.project_id).await
+    {
+        return error_response(status, message);
+    }
     if account.bucket_count > 0 {
         return error_response(
             StatusCode::CONFLICT,
@@ -1260,145 +1497,98 @@ async fn delete_account(
 
 async fn test_account(
     State(state): State<Arc<CosPluginState>>,
+    headers: HeaderMap,
     Path(account_id): Path<i64>,
 ) -> Response {
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
+        Err((status, message)) => return error_response(status, message),
+    };
     let account = match fetch_account_by_id(&state.pool, account_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let secret_key = match state.decrypt_secret(&account.encrypted_secret_key).await {
-        Ok(value) => value,
-        Err((status, message)) => return error_response(status, message),
-    };
-    let ok = !account.secret_id.trim().is_empty() && !secret_key.trim().is_empty();
-    Json(json!({
-        "ok": ok,
-        "region": account.default_region,
-        "secret_id_masked": mask_secret_id(&account.secret_id)
-    }))
-    .into_response()
+    if let Err((status, message)) =
+        check_cos_permission(&state.pool, &caller, PERMISSION_MANAGE, account.project_id).await
+    {
+        return error_response(status, message);
+    }
+    match test_account_connection(&state, &account).await {
+        Ok(result) => Json(result).into_response(),
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
 async fn list_remote_buckets(
     State(state): State<Arc<CosPluginState>>,
+    headers: HeaderMap,
     Path(account_id): Path<i64>,
 ) -> Response {
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
+        Err((status, message)) => return error_response(status, message),
+    };
     let account = match fetch_account_by_id(&state.pool, account_id).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let secret_key = match state.decrypt_secret(&account.encrypted_secret_key).await {
-        Ok(value) => value,
-        Err((status, message)) => return error_response(status, message),
-    };
-    let host = "service.cos.myqcloud.com";
-    let mut headers_map = BTreeMap::new();
-    headers_map.insert("host".to_string(), host.to_string());
-    let (authorization, _, _, _, _) = match build_cos_v5_authorization(
-        &account.secret_id,
-        &secret_key,
-        "GET",
-        "/",
-        &BTreeMap::new(),
-        &headers_map,
-        300,
-    ) {
-        Ok(value) => value,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-    };
-    let response = match state
-        .http_client
-        .get(format!("https://{host}/"))
-        .header("Host", host)
-        .header("Authorization", authorization)
-        .send()
-        .await
+    if let Err((status, message)) =
+        check_cos_permission(&state.pool, &caller, PERMISSION_MANAGE, account.project_id).await
     {
-        Ok(result) => result,
-        Err(error) => {
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                format!("拉取腾讯云远端存储桶列表失败：{error}"),
-            );
-        }
-    };
-    let xml = response.text().await.unwrap_or_default();
-    let buckets: Vec<Value> = extract_xml_blocks(&xml, "Bucket")
-        .into_iter()
-        .map(|block| {
-            json!({
-                "name": extract_xml_tag(&block, "Name"),
-                "region": extract_xml_tag(&block, "Location"),
-                "creation_date": extract_xml_tag(&block, "CreationDate")
-            })
-        })
-        .collect();
-    Json(json!({ "buckets": buckets })).into_response()
+        return error_response(status, message);
+    }
+    match list_remote_buckets_for_account(&state, &account).await {
+        Ok(buckets) => Json(json!({ "buckets": buckets })).into_response(),
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
 async fn list_buckets(
     State(state): State<Arc<CosPluginState>>,
+    headers: HeaderMap,
     Query(query): Query<ScopeListQuery>,
 ) -> Response {
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
+        Err((status, message)) => return error_response(status, message),
+    };
     let include_disabled = matches!(
-        query.include_disabled.as_deref().unwrap_or("").to_ascii_lowercase().as_str(),
+        query
+            .include_disabled
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
         "1" | "true"
     );
     let scope_filter = query.scope.as_deref().unwrap_or("").trim();
-    let rows = match sqlx::query(
-        "SELECT b.id::bigint AS id,
-                b.project_id::bigint AS project_id,
-                COALESCE(p.name, '') AS project_name,
-                b.account_id::bigint AS account_id,
-                COALESCE(a.name, '') AS account_name,
-                a.project_id::bigint AS account_project_id,
-                b.name, b.slug, b.bucket_name, b.region, b.endpoint_mode, b.root_prefix,
-                b.custom_domain, b.cdn_domain, b.cdn_refresh_enabled, b.default_acl,
-                b.default_storage_class, b.default_cache_control, b.allow_write, b.allow_delete,
-                b.enable_sts_direct_upload, b.sts_max_duration_seconds, b.is_default, b.enabled,
-                b.description, b.created_at, b.updated_at
-         FROM public.tencent_cos_cosbucket b
-         LEFT JOIN public.projects_project p ON p.id = b.project_id
-         LEFT JOIN public.tencent_cos_cosaccount a ON a.id = b.account_id
-         WHERE ($1::bool OR b.enabled = TRUE)
-           AND ($2::bigint IS NULL OR b.project_id IS NULL OR b.project_id = $2)
-           AND ($3::text = '' OR ($3 = 'global' AND b.project_id IS NULL) OR ($3 = 'project' AND b.project_id IS NOT NULL))
-         ORDER BY b.is_default DESC, b.project_id ASC NULLS LAST, b.name ASC, b.id ASC",
+    match fetch_visible_buckets_for_caller(
+        &state.pool,
+        &caller,
+        query.project_id,
+        include_disabled,
+        scope_filter,
     )
-    .bind(include_disabled)
-    .bind(query.project_id)
-    .bind(scope_filter)
-    .fetch_all(&state.pool)
     .await
     {
-        Ok(items) => items,
-        Err(error) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("查询 COS 存储桶列表失败：{error}"),
-            );
+        Ok(buckets) => {
+            let payload: Vec<Value> = buckets.into_iter().map(|bucket| bucket.to_api_json()).collect();
+            Json(Value::Array(payload)).into_response()
         }
-    };
-    let mut results = Vec::with_capacity(rows.len());
-    for row in rows {
-        match CosBucketRow::from_pg_row(&row) {
-            Ok(bucket) => results.push(bucket.to_api_json()),
-            Err(error) => {
-                return error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("解析 COS 存储桶列表失败：{error}"),
-                );
-            }
-        }
+        Err((status, message)) => error_response(status, message),
     }
-    Json(Value::Array(results)).into_response()
 }
 
 async fn get_bucket(
     State(state): State<Arc<CosPluginState>>,
+    headers: HeaderMap,
     Path(bucket_id): Path<i64>,
 ) -> Response {
-    match fetch_bucket_by_id(&state.pool, bucket_id).await {
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
+        Err((status, message)) => return error_response(status, message),
+    };
+    match resolve_bucket_by_id_for_caller(&state.pool, bucket_id, &caller, PERMISSION_VIEW).await {
         Ok(bucket) => Json(bucket.to_api_json()).into_response(),
         Err((status, message)) => error_response(status, message),
     }
@@ -1458,28 +1648,87 @@ fn default_sts_duration() -> i32 {
     1800
 }
 
+fn validate_bucket_account_scope(
+    bucket_project_id: Option<i64>,
+    account_project_id: Option<i64>,
+) -> Result<(), (StatusCode, String)> {
+    if bucket_project_id.is_none() && account_project_id.is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "平台全局存储桶不能绑定项目专属腾讯云账号。".to_string(),
+        ));
+    }
+    if let (Some(project_id), Some(account_project)) = (bucket_project_id, account_project_id) {
+        if project_id != account_project {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "不能跨项目绑定其他项目的专属腾讯云账号。".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn ensure_bucket_slug_unique(
+    pool: &PgPool,
+    project_id: Option<i64>,
+    slug: &str,
+    exclude_bucket_id: Option<i64>,
+) -> Result<(), (StatusCode, String)> {
+    let duplicate: Option<i64> = sqlx::query_scalar(
+        "SELECT id::bigint
+         FROM public.tencent_cos_cosbucket
+         WHERE project_id IS NOT DISTINCT FROM $1
+           AND slug = $2
+           AND ($3::bigint IS NULL OR id <> $3)
+         LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(slug)
+    .bind(exclude_bucket_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("校验 COS 存储桶标识唯一性失败：{error}"),
+        )
+    })?;
+    if duplicate.is_some() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("同一作用域下已存在标识为 {slug} 的存储桶。"),
+        ));
+    }
+    Ok(())
+}
+
 async fn create_bucket(
     State(state): State<Arc<CosPluginState>>,
     headers: HeaderMap,
     Json(payload): Json<CreateBucketPayload>,
 ) -> Response {
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Some(target_project_id) = payload.project {
+        if let Err((status, message)) = ensure_project_exists(&state.pool, target_project_id).await {
+            return error_response(status, message);
+        }
+    }
+    if let Err((status, message)) =
+        check_cos_permission(&state.pool, &caller, PERMISSION_MANAGE, payload.project).await
+    {
+        return error_response(status, message);
+    }
     let account = match fetch_account_by_id(&state.pool, payload.account).await {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    if payload.project.is_none() && account.project_id.is_some() {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            "平台全局存储桶不能绑定项目专属腾讯云账号。",
-        );
-    }
-    if let (Some(project_id), Some(account_project_id)) = (payload.project, account.project_id) {
-        if project_id != account_project_id {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "不能跨项目绑定其他项目的专属腾讯云账号。",
-            );
-        }
+    if let Err((status, message)) = validate_bucket_account_scope(payload.project, account.project_id)
+    {
+        return error_response(status, message);
     }
     let clean_prefix = match normalize_relative_path(&payload.root_prefix, true) {
         Ok(value) => value,
@@ -1490,6 +1739,11 @@ async fn create_bucket(
     } else {
         payload.slug.trim().to_string()
     };
+    if let Err((status, message)) =
+        ensure_bucket_slug_unique(&state.pool, payload.project, &slug, None).await
+    {
+        return error_response(status, message);
+    }
     if payload.is_default {
         let _ = sqlx::query(
             "UPDATE public.tencent_cos_cosbucket
@@ -1532,7 +1786,7 @@ async fn create_bucket(
     .bind(payload.is_default)
     .bind(payload.enabled)
     .bind(&payload.description)
-    .bind(caller_user_id(&headers))
+    .bind(caller.user_id)
     .fetch_one(&state.pool)
     .await
     {
@@ -1552,17 +1806,36 @@ async fn create_bucket(
 
 async fn update_bucket(
     State(state): State<Arc<CosPluginState>>,
+    headers: HeaderMap,
     Path(bucket_id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let existing = match fetch_bucket_by_id(&state.pool, bucket_id).await {
-        Ok(record) => record,
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
         Err((status, message)) => return error_response(status, message),
     };
+    let existing =
+        match resolve_bucket_by_id_for_caller(&state.pool, bucket_id, &caller, PERMISSION_MANAGE)
+            .await
+        {
+            Ok(record) => record,
+            Err((status, message)) => return error_response(status, message),
+        };
     let account_id = payload
         .get("account")
         .and_then(Value::as_i64)
         .unwrap_or(existing.account_id);
+    if account_id != existing.account_id {
+        let account = match fetch_account_by_id(&state.pool, account_id).await {
+            Ok(record) => record,
+            Err((status, message)) => return error_response(status, message),
+        };
+        if let Err((status, message)) =
+            validate_bucket_account_scope(existing.project_id, account.project_id)
+        {
+            return error_response(status, message);
+        }
+    }
     let name = payload
         .get("name")
         .and_then(Value::as_str)
@@ -1573,6 +1846,11 @@ async fn update_bucket(
         .and_then(Value::as_str)
         .map(|value| value.trim().to_string())
         .unwrap_or(existing.slug);
+    if let Err((status, message)) =
+        ensure_bucket_slug_unique(&state.pool, existing.project_id, &slug, Some(bucket_id)).await
+    {
+        return error_response(status, message);
+    }
     let bucket_name = payload
         .get("bucket_name")
         .and_then(Value::as_str)
@@ -1714,8 +1992,18 @@ async fn update_bucket(
 
 async fn delete_bucket(
     State(state): State<Arc<CosPluginState>>,
+    headers: HeaderMap,
     Path(bucket_id): Path<i64>,
 ) -> Response {
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        resolve_bucket_by_id_for_caller(&state.pool, bucket_id, &caller, PERMISSION_MANAGE).await
+    {
+        return error_response(status, message);
+    }
     if let Err(error) = sqlx::query("DELETE FROM public.tencent_cos_cosbucket WHERE id = $1")
         .bind(bucket_id)
         .execute(&state.pool)
@@ -1729,160 +2017,64 @@ async fn delete_bucket(
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn signed_cos_request(
-    state: &CosPluginState,
-    bucket: &CosBucketRow,
-    method: reqwest::Method,
-    uri_pathname: &str,
-    query_params: &BTreeMap<String, String>,
-    body: Option<Vec<u8>>,
-    content_type: Option<&str>,
-) -> Result<reqwest::Response, (StatusCode, String)> {
-    let account = fetch_account_by_id(&state.pool, bucket.account_id).await?;
-    let secret_key = state.decrypt_secret(&account.encrypted_secret_key).await?;
-    let host = bucket.cos_host();
-    let mut signed_headers = BTreeMap::new();
-    signed_headers.insert("host".to_string(), host.clone());
-    let (authorization, _, _, _, _) = build_cos_v5_authorization(
-        &account.secret_id,
-        &secret_key,
-        method.as_str(),
-        uri_pathname,
-        query_params,
-        &signed_headers,
-        300,
-    )
-    .map_err(|message| (StatusCode::BAD_REQUEST, message))?;
-    let encoded_path = if uri_pathname == "/" {
-        "/".to_string()
-    } else {
-        format!("/{}", encode_cos_key(uri_pathname.trim_start_matches('/')))
-    };
-    let mut url = format!("https://{host}{encoded_path}");
-    if !query_params.is_empty() {
-        let query_string = query_params
-            .iter()
-            .map(|(key, value)| format!("{}={}", percent_encode(key), percent_encode(value)))
-            .collect::<Vec<_>>()
-            .join("&");
-        url.push('?');
-        url.push_str(&query_string);
-    }
-    let mut request = state
-        .http_client
-        .request(method, &url)
-        .header("Host", host)
-        .header("Authorization", authorization);
-    if let Some(mime) = content_type {
-        if !mime.is_empty() {
-            request = request.header(header::CONTENT_TYPE, mime);
-        }
-    }
-    if let Some(bytes) = body {
-        request = request.body(bytes);
-    }
-    request
-        .send()
-        .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, format!("请求腾讯云 COS 失败：{error}")))
-}
-
 async fn test_bucket(
     State(state): State<Arc<CosPluginState>>,
+    headers: HeaderMap,
     Path(bucket_id): Path<i64>,
 ) -> Response {
-    let bucket = match fetch_bucket_by_id(&state.pool, bucket_id).await {
-        Ok(record) => record,
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
         Err((status, message)) => return error_response(status, message),
     };
-    let mut params = BTreeMap::new();
-    params.insert("list-type".to_string(), "2".to_string());
-    params.insert("max-keys".to_string(), "1".to_string());
-    if !bucket.root_prefix.trim().is_empty() {
-        if let Ok(prefix) = bucket.full_key("", true) {
-            params.insert("prefix".to_string(), prefix);
-        }
+    let bucket =
+        match resolve_bucket_by_id_for_caller(&state.pool, bucket_id, &caller, PERMISSION_VIEW)
+            .await
+        {
+            Ok(record) => record,
+            Err((status, message)) => return error_response(status, message),
+        };
+    match test_bucket_connection(&state, &bucket).await {
+        Ok(result) => Json(result).into_response(),
+        Err((status, message)) => error_response(status, message),
     }
-    let response = match signed_cos_request(
-        &state,
-        &bucket,
-        reqwest::Method::GET,
-        "/",
-        &params,
-        None,
-        None,
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err((status, message)) => return error_response(status, message),
-    };
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return error_response(
-            StatusCode::BAD_GATEWAY,
-            format!("存储桶连通性测试失败（HTTP {status}）：{body}"),
-        );
-    }
-    Json(json!({
-        "ok": true,
-        "bucket_name": bucket.bucket_name,
-        "region": bucket.region,
-        "probe_mode": "prefix_list",
-        "cors_ready": true,
-        "cors_status": "ready",
-        "message": format!("存储桶 {}（{}）连通正常。", bucket.bucket_name, bucket.region)
-    }))
-    .into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct CorsQuery {
+    origin: Option<String>,
 }
 
 async fn get_cors(
     State(state): State<Arc<CosPluginState>>,
+    headers: HeaderMap,
     Path(bucket_id): Path<i64>,
+    Query(query): Query<CorsQuery>,
 ) -> Response {
-    let bucket = match fetch_bucket_by_id(&state.pool, bucket_id).await {
-        Ok(record) => record,
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
         Err((status, message)) => return error_response(status, message),
     };
-    let mut params = BTreeMap::new();
-    params.insert("cors".to_string(), String::new());
-    let response = match signed_cos_request(
-        &state,
-        &bucket,
-        reqwest::Method::GET,
-        "/",
-        &params,
-        None,
-        None,
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err((status, message)) => return error_response(status, message),
-    };
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return Json(json!({ "cors_ready": false, "status": "missing", "rules": [] }))
-            .into_response();
-    }
-    let xml = response.text().await.unwrap_or_default();
-    let rules: Vec<Value> = extract_xml_blocks(&xml, "CORSRule")
-        .into_iter()
-        .map(|block| {
-            json!({
-                "ID": extract_xml_tag(&block, "ID"),
-                "AllowedOrigin": extract_xml_blocks(&block, "AllowedOrigin"),
-                "AllowedMethod": extract_xml_blocks(&block, "AllowedMethod"),
-                "AllowedHeader": extract_xml_blocks(&block, "AllowedHeader")
-            })
+    let bucket =
+        match resolve_bucket_by_id_for_caller(&state.pool, bucket_id, &caller, PERMISSION_VIEW)
+            .await
+        {
+            Ok(record) => record,
+            Err((status, message)) => return error_response(status, message),
+        };
+    let expected_origin = query
+        .origin
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            headers
+                .get(header::ORIGIN)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string)
         })
-        .collect();
-    Json(json!({
-        "cors_ready": !rules.is_empty(),
-        "status": if rules.is_empty() { "missing" } else { "ready" },
-        "rules": rules
-    }))
-    .into_response()
+        .unwrap_or_default();
+    match inspect_bucket_cors(&state, &bucket, &expected_origin).await {
+        Ok(result) => Json(result).into_response(),
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
 async fn put_cors(
@@ -1891,25 +2083,50 @@ async fn put_cors(
     Path(bucket_id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let bucket = match fetch_bucket_by_id(&state.pool, bucket_id).await {
-        Ok(record) => record,
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
         Err((status, message)) => return error_response(status, message),
     };
-    state
-        .record_audit(
-            &bucket,
-            caller_user_id(&headers),
-            "web",
-            "cors_update",
-            "",
-            "",
-            0,
-            true,
-            "",
-            payload.clone(),
-        )
-        .await;
-    Json(json!({ "cors_ready": true, "status": "ready", "rules": payload })).into_response()
+    let bucket =
+        match resolve_bucket_by_id_for_caller(&state.pool, bucket_id, &caller, PERMISSION_MANAGE)
+            .await
+        {
+            Ok(record) => record,
+            Err((status, message)) => return error_response(status, message),
+        };
+    let allowed_origins: Vec<String> = payload
+        .get("allowed_origins")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|origin| origin.trim().to_string())
+                .filter(|origin| !origin.is_empty())
+                .collect()
+        })
+        .filter(|items: &Vec<String>| !items.is_empty())
+        .unwrap_or_else(|| vec!["*".to_string()]);
+    match configure_bucket_cors(&state, &bucket, &allowed_origins).await {
+        Ok(result) => {
+            state
+                .record_audit(
+                    &bucket,
+                    Some(caller.user_id),
+                    "web",
+                    "cors_update",
+                    "",
+                    "",
+                    0,
+                    true,
+                    "",
+                    json!({ "allowed_origins": allowed_origins }),
+                )
+                .await;
+            Json(result).into_response()
+        }
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -1920,138 +2137,40 @@ struct ObjectsQuery {
     search: Option<String>,
     continuation_token: Option<String>,
     max_keys: Option<usize>,
+    recursive: Option<String>,
 }
 
 async fn list_objects(
     State(state): State<Arc<CosPluginState>>,
+    headers: HeaderMap,
     Path(bucket_id): Path<i64>,
     Query(query): Query<ObjectsQuery>,
 ) -> Response {
-    let bucket = match fetch_bucket_by_id(&state.pool, bucket_id).await {
-        Ok(record) => record,
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
         Err((status, message)) => return error_response(status, message),
     };
+    let bucket =
+        match resolve_bucket_by_id_for_caller(&state.pool, bucket_id, &caller, PERMISSION_VIEW)
+            .await
+        {
+            Ok(record) => record,
+            Err((status, message)) => return error_response(status, message),
+        };
     let raw_prefix = query.path.or(query.prefix).unwrap_or_default();
-    let clean_prefix = match normalize_relative_path(&raw_prefix, true) {
-        Ok(value) => value,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-    };
-    let full_prefix = match bucket.full_key(&clean_prefix, !clean_prefix.is_empty()) {
-        Ok(value) => value,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-    };
-    let search = query.search.unwrap_or_default().trim().to_string();
-    let query_prefix = if !search.is_empty() && !search.contains('/') {
-        format!("{full_prefix}{search}")
-    } else if !search.is_empty() {
-        bucket.full_key(&search, false).unwrap_or(full_prefix.clone())
-    } else {
-        full_prefix.clone()
-    };
-    let max_keys = query.max_keys.unwrap_or(100).clamp(1, 1000);
-    let mut params = BTreeMap::new();
-    params.insert("list-type".to_string(), "2".to_string());
-    params.insert("delimiter".to_string(), "/".to_string());
-    params.insert("max-keys".to_string(), max_keys.to_string());
-    if !query_prefix.is_empty() {
-        params.insert("prefix".to_string(), query_prefix);
-    }
-    if let Some(token) = query.continuation_token.filter(|value| !value.is_empty()) {
-        params.insert("continuation-token".to_string(), token);
-    }
-    let response = match signed_cos_request(
-        &state,
-        &bucket,
-        reqwest::Method::GET,
-        "/",
-        &params,
-        None,
-        None,
-    )
-    .await
+    let search = query.search.unwrap_or_default();
+    let token = query.continuation_token.unwrap_or_default();
+    let max_keys = query.max_keys.unwrap_or(100);
+    match list_bucket_objects(&state, &bucket, &raw_prefix, &search, &token, max_keys, false).await
     {
-        Ok(result) => result,
-        Err((status, message)) => return error_response(status, message),
-    };
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return error_response(
-            StatusCode::BAD_GATEWAY,
-            format!("列举存储桶对象失败（HTTP {status}）：{body}"),
-        );
-    }
-    let xml = response.text().await.unwrap_or_default();
-    let mut entries = Vec::new();
-    for block in extract_xml_blocks(&xml, "CommonPrefixes") {
-        let raw_key = extract_xml_tag(&block, "Prefix");
-        let relative = bucket.relative_key(&raw_key).trim_end_matches('/').to_string();
-        if relative.is_empty() {
-            continue;
+        Ok(mut listing) => {
+            if let Some(object) = listing.as_object_mut() {
+                object.insert("bucket".to_string(), bucket.to_api_json());
+            }
+            Json(listing).into_response()
         }
-        let name = relative.rsplit('/').next().unwrap_or(&relative).to_string();
-        let urls = bucket.build_urls(&relative, true).unwrap_or_else(|_| json!({}));
-        entries.push(json!({
-            "name": name,
-            "path": relative,
-            "full_key": urls["full_key"],
-            "is_dir": true,
-            "size": 0,
-            "mtime_ms": 0,
-            "storage_class": "",
-            "etag": "",
-            "content_type": "",
-            "origin_url": urls["origin_url"],
-            "cdn_url": urls["cdn_url"],
-            "public_url": urls["public_url"],
-            "cos_uri": urls["cos_uri"]
-        }));
+        Err((status, message)) => error_response(status, message),
     }
-    for block in extract_xml_blocks(&xml, "Contents") {
-        let raw_key = extract_xml_tag(&block, "Key");
-        if raw_key == full_prefix || raw_key.ends_with('/') {
-            continue;
-        }
-        let relative = bucket.relative_key(&raw_key);
-        if relative.is_empty() {
-            continue;
-        }
-        let name = relative.rsplit('/').next().unwrap_or(&relative).to_string();
-        let size: i64 = extract_xml_tag(&block, "Size").parse().unwrap_or(0);
-        let etag = extract_xml_tag(&block, "ETag").trim_matches('"').to_string();
-        let storage_class = extract_xml_tag(&block, "StorageClass");
-        let last_modified = extract_xml_tag(&block, "LastModified");
-        let mtime_ms = DateTime::parse_from_rfc3339(&last_modified)
-            .map(|dt| dt.timestamp_millis())
-            .unwrap_or(0);
-        let urls = bucket.build_urls(&relative, false).unwrap_or_else(|_| json!({}));
-        entries.push(json!({
-            "name": name,
-            "path": relative,
-            "full_key": urls["full_key"],
-            "is_dir": false,
-            "size": size,
-            "mtime_ms": mtime_ms,
-            "storage_class": if storage_class.is_empty() { "STANDARD".to_string() } else { storage_class },
-            "etag": etag,
-            "content_type": "",
-            "origin_url": urls["origin_url"],
-            "cdn_url": urls["cdn_url"],
-            "public_url": urls["public_url"],
-            "cos_uri": urls["cos_uri"]
-        }));
-    }
-    let is_truncated = extract_xml_tag(&xml, "IsTruncated").eq_ignore_ascii_case("true");
-    let next_token = extract_xml_tag(&xml, "NextContinuationToken");
-    Json(json!({
-        "bucket": bucket.to_api_json(),
-        "path": clean_prefix,
-        "prefix": clean_prefix,
-        "entries": entries,
-        "is_truncated": is_truncated,
-        "next_continuation_token": next_token
-    }))
-    .into_response()
 }
 
 async fn delete_objects(
@@ -2061,18 +2180,38 @@ async fn delete_objects(
     Query(query): Query<ObjectsQuery>,
     body: Option<Json<Value>>,
 ) -> Response {
-    let bucket = match fetch_bucket_by_id(&state.pool, bucket_id).await {
-        Ok(record) => record,
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
         Err((status, message)) => return error_response(status, message),
     };
+    let bucket =
+        match resolve_bucket_by_id_for_caller(&state.pool, bucket_id, &caller, PERMISSION_DELETE)
+            .await
+        {
+            Ok(record) => record,
+            Err((status, message)) => return error_response(status, message),
+        };
     if !bucket.allow_delete {
         return error_response(
             StatusCode::FORBIDDEN,
             format!("存储桶「{}」未开放删除权限。", bucket.name),
         );
     }
+
     let mut paths = Vec::new();
+    let mut recursive = matches!(
+        query
+            .recursive
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true"
+    );
     if let Some(Json(payload)) = body {
+        if let Some(flag) = payload.get("recursive").and_then(Value::as_bool) {
+            recursive = flag;
+        }
         if let Some(array) = payload.get("paths").and_then(Value::as_array) {
             for item in array {
                 if let Some(text) = item.as_str() {
@@ -2097,117 +2236,52 @@ async fn delete_objects(
     if paths.is_empty() {
         return error_response(StatusCode::BAD_REQUEST, "请指定至少一个待删除的对象路径。");
     }
-    let mut deleted_keys = Vec::new();
-    for raw_path in &paths {
-        let full_key = match bucket.full_key(raw_path, false) {
-            Ok(value) => value,
-            Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-        };
-        let uri_pathname = format!("/{full_key}");
-        let response = match signed_cos_request(
-            &state,
-            &bucket,
-            reqwest::Method::DELETE,
-            &uri_pathname,
-            &BTreeMap::new(),
-            None,
-            None,
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err((status, message)) => return error_response(status, message),
-        };
-        if response.status().is_success() || response.status() == reqwest::StatusCode::NOT_FOUND {
-            deleted_keys.push(full_key);
+
+    match delete_bucket_objects(&state, &bucket, &paths, recursive).await {
+        Ok(result) => {
+            let deleted_count = result["deleted_count"].as_i64().unwrap_or(0);
+            state
+                .record_audit(
+                    &bucket,
+                    Some(caller.user_id),
+                    "web",
+                    "delete",
+                    &paths.join(","),
+                    "",
+                    0,
+                    true,
+                    "",
+                    json!({ "deleted_count": deleted_count, "recursive": recursive }),
+                )
+                .await;
+            Json(result).into_response()
         }
+        Err((status, message)) => error_response(status, message),
     }
-    let joined = paths.join(",");
-    state
-        .record_audit(
-            &bucket,
-            caller_user_id(&headers),
-            "web",
-            "delete",
-            &joined,
-            "",
-            0,
-            true,
-            "",
-            json!({ "deleted_count": deleted_keys.len() }),
-        )
-        .await;
-    Json(json!({ "deleted_count": deleted_keys.len(), "deleted_keys": deleted_keys }))
-        .into_response()
 }
 
 async fn head_object(
     State(state): State<Arc<CosPluginState>>,
+    headers: HeaderMap,
     Path(bucket_id): Path<i64>,
     Query(query): Query<ObjectsQuery>,
 ) -> Response {
-    let bucket = match fetch_bucket_by_id(&state.pool, bucket_id).await {
-        Ok(record) => record,
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
         Err((status, message)) => return error_response(status, message),
     };
+    let bucket =
+        match resolve_bucket_by_id_for_caller(&state.pool, bucket_id, &caller, PERMISSION_VIEW)
+            .await
+        {
+            Ok(record) => record,
+            Err((status, message)) => return error_response(status, message),
+        };
     let raw_path = query.path.or(query.key).unwrap_or_default();
-    let clean_path = match normalize_relative_path(&raw_path, false) {
-        Ok(value) => value,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-    };
-    let full_key = match bucket.full_key(&clean_path, false) {
-        Ok(value) => value,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-    };
-    let response = match signed_cos_request(
-        &state,
-        &bucket,
-        reqwest::Method::HEAD,
-        &format!("/{full_key}"),
-        &BTreeMap::new(),
-        None,
-        None,
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err((status, message)) => return error_response(status, message),
-    };
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return error_response(StatusCode::NOT_FOUND, "目标 COS 对象不存在。");
+    match head_bucket_object(&state, &bucket, &raw_path).await {
+        Ok(meta) => Json(meta).into_response(),
+        Err((status, message)) => error_response(status, message),
     }
-    let size_bytes: i64 = response
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|text| text.parse().ok())
-        .unwrap_or(0);
-    let content_type = response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let etag = response
-        .headers()
-        .get(header::ETAG)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .trim_matches('"')
-        .to_string();
-    let urls = bucket.build_urls(&clean_path, false).unwrap_or_else(|_| json!({}));
-    Json(json!({
-        "path": clean_path,
-        "full_key": full_key,
-        "size_bytes": size_bytes,
-        "content_type": content_type,
-        "etag": etag,
-        "origin_url": urls["origin_url"],
-        "cdn_url": urls["cdn_url"],
-        "public_url": urls["public_url"],
-        "cos_uri": urls["cos_uri"]
-    }))
-    .into_response()
 }
 
 async fn update_object_meta(
@@ -2216,38 +2290,108 @@ async fn update_object_meta(
     Path(bucket_id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let bucket = match fetch_bucket_by_id(&state.pool, bucket_id).await {
-        Ok(record) => record,
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
         Err((status, message)) => return error_response(status, message),
     };
+    let bucket =
+        match resolve_bucket_by_id_for_caller(&state.pool, bucket_id, &caller, PERMISSION_WRITE)
+            .await
+        {
+            Ok(record) => record,
+            Err((status, message)) => return error_response(status, message),
+        };
+    if !bucket.allow_write {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            format!("存储桶「{}」未开放写入权限。", bucket.name),
+        );
+    }
     let path = payload.get("path").and_then(Value::as_str).unwrap_or("");
-    state
-        .record_audit(
-            &bucket,
-            caller_user_id(&headers),
-            "web",
-            "meta_update",
-            path,
-            "",
-            0,
-            true,
-            "",
-            payload.clone(),
-        )
-        .await;
-    Json(payload).into_response()
+    let metadata = payload.get("metadata").and_then(Value::as_object).map(|map| {
+        map.iter()
+            .map(|(meta_key, meta_value)| {
+                (
+                    meta_key.clone(),
+                    meta_value
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| meta_value.to_string()),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    });
+    let options = UpdateObjectMetaOptions {
+        content_type: payload
+            .get("content_type")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        cache_control: payload
+            .get("cache_control")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        content_disposition: payload
+            .get("content_disposition")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        content_encoding: payload
+            .get("content_encoding")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        storage_class: payload
+            .get("storage_class")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        acl: payload.get("acl").and_then(Value::as_str).map(str::to_string),
+        metadata,
+    };
+    match update_bucket_object_metadata(&state, &bucket, path, options).await {
+        Ok(result) => {
+            state
+                .record_audit(
+                    &bucket,
+                    Some(caller.user_id),
+                    "web",
+                    "meta_update",
+                    result["path"].as_str().unwrap_or(path),
+                    "",
+                    0,
+                    true,
+                    "",
+                    json!({
+                        "acl": result["acl"],
+                        "storage_class": result["storage_class"]
+                    }),
+                )
+                .await;
+            Json(result).into_response()
+        }
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
 async fn list_object_versions(
     State(state): State<Arc<CosPluginState>>,
+    headers: HeaderMap,
     Path(bucket_id): Path<i64>,
     Query(query): Query<ObjectsQuery>,
 ) -> Response {
-    let _bucket = match fetch_bucket_by_id(&state.pool, bucket_id).await {
-        Ok(record) => record,
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
         Err((status, message)) => return error_response(status, message),
     };
-    Json(json!({ "path": query.path.unwrap_or_default(), "versions": [] })).into_response()
+    let bucket =
+        match resolve_bucket_by_id_for_caller(&state.pool, bucket_id, &caller, PERMISSION_VIEW)
+            .await
+        {
+            Ok(record) => record,
+            Err((status, message)) => return error_response(status, message),
+        };
+    let raw_path = query.path.or(query.key).unwrap_or_default();
+    match list_bucket_object_versions(&state, &bucket, &raw_path).await {
+        Ok(versions) => Json(json!({ "path": raw_path, "versions": versions })).into_response(),
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
 async fn mkdir_object(
@@ -2256,10 +2400,17 @@ async fn mkdir_object(
     Path(bucket_id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let bucket = match fetch_bucket_by_id(&state.pool, bucket_id).await {
-        Ok(record) => record,
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
         Err((status, message)) => return error_response(status, message),
     };
+    let bucket =
+        match resolve_bucket_by_id_for_caller(&state.pool, bucket_id, &caller, PERMISSION_WRITE)
+            .await
+        {
+            Ok(record) => record,
+            Err((status, message)) => return error_response(status, message),
+        };
     if !bucket.allow_write {
         return error_response(
             StatusCode::FORBIDDEN,
@@ -2267,55 +2418,26 @@ async fn mkdir_object(
         );
     }
     let raw_path = payload.get("path").and_then(Value::as_str).unwrap_or("");
-    let clean_path = match normalize_relative_path(raw_path, false) {
-        Ok(value) => value,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-    };
-    let full_key = match bucket.full_key(&clean_path, true) {
-        Ok(value) => value,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-    };
-    let response = match signed_cos_request(
-        &state,
-        &bucket,
-        reqwest::Method::PUT,
-        &format!("/{full_key}"),
-        &BTreeMap::new(),
-        Some(Vec::new()),
-        Some("application/x-directory"),
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err((status, message)) => return error_response(status, message),
-    };
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return error_response(
-            StatusCode::BAD_GATEWAY,
-            format!("新建 COS 目录失败（HTTP {status}）：{body}"),
-        );
+    match mkdir_bucket_object(&state, &bucket, raw_path).await {
+        Ok(result) => {
+            state
+                .record_audit(
+                    &bucket,
+                    Some(caller.user_id),
+                    "web",
+                    "mkdir",
+                    result["path"].as_str().unwrap_or(""),
+                    "",
+                    0,
+                    true,
+                    "",
+                    json!({}),
+                )
+                .await;
+            (StatusCode::CREATED, Json(result)).into_response()
+        }
+        Err((status, message)) => error_response(status, message),
     }
-    state
-        .record_audit(
-            &bucket,
-            caller_user_id(&headers),
-            "web",
-            "mkdir",
-            &clean_path,
-            "",
-            0,
-            true,
-            "",
-            json!({}),
-        )
-        .await;
-    (
-        StatusCode::CREATED,
-        Json(json!({ "ok": true, "path": clean_path, "full_key": full_key })),
-    )
-        .into_response()
 }
 
 async fn copy_move_object(
@@ -2324,10 +2446,23 @@ async fn copy_move_object(
     Path(bucket_id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let bucket = match fetch_bucket_by_id(&state.pool, bucket_id).await {
-        Ok(record) => record,
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
         Err((status, message)) => return error_response(status, message),
     };
+    let bucket =
+        match resolve_bucket_by_id_for_caller(&state.pool, bucket_id, &caller, PERMISSION_WRITE)
+            .await
+        {
+            Ok(record) => record,
+            Err((status, message)) => return error_response(status, message),
+        };
+    if !bucket.allow_write {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            format!("存储桶「{}」未开放写入权限。", bucket.name),
+        );
+    }
     let source_path = payload
         .get("source_path")
         .and_then(Value::as_str)
@@ -2337,85 +2472,81 @@ async fn copy_move_object(
         .and_then(Value::as_str)
         .unwrap_or("");
     let is_move = payload.get("move").and_then(Value::as_bool).unwrap_or(false);
-    let action = if is_move { "move" } else { "copy" };
-    state
-        .record_audit(
-            &bucket,
-            caller_user_id(&headers),
-            "web",
-            action,
-            source_path,
-            target_path,
-            0,
-            true,
-            "",
-            json!({}),
-        )
-        .await;
-    Json(json!({
-        "ok": true,
-        "source_path": source_path,
-        "target_path": target_path,
-        "move": is_move
-    }))
-    .into_response()
+    if is_move && !bucket.allow_delete {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            format!("存储桶「{}」未开放删除权限，无法移动对象。", bucket.name),
+        );
+    }
+    match copy_move_bucket_object(
+        &state,
+        &bucket,
+        source_path,
+        target_path,
+        CopyObjectOptions {
+            move_object: is_move,
+            ..Default::default()
+        },
+    )
+    .await
+    {
+        Ok(result) => {
+            state
+                .record_audit(
+                    &bucket,
+                    Some(caller.user_id),
+                    "web",
+                    if is_move { "move" } else { "copy" },
+                    result["source_path"].as_str().unwrap_or(""),
+                    result["target_path"].as_str().unwrap_or(""),
+                    0,
+                    true,
+                    "",
+                    json!({}),
+                )
+                .await;
+            Json(result).into_response()
+        }
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
 async fn read_object_text(
     State(state): State<Arc<CosPluginState>>,
+    headers: HeaderMap,
     Path(bucket_id): Path<i64>,
     Query(query): Query<ObjectsQuery>,
 ) -> Response {
-    let bucket = match fetch_bucket_by_id(&state.pool, bucket_id).await {
-        Ok(record) => record,
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
         Err((status, message)) => return error_response(status, message),
     };
+    let bucket =
+        match resolve_bucket_by_id_for_caller(&state.pool, bucket_id, &caller, PERMISSION_VIEW)
+            .await
+        {
+            Ok(record) => record,
+            Err((status, message)) => return error_response(status, message),
+        };
     let raw_path = query.path.or(query.key).unwrap_or_default();
-    let clean_path = match normalize_relative_path(&raw_path, false) {
-        Ok(value) => value,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-    };
-    let full_key = match bucket.full_key(&clean_path, false) {
-        Ok(value) => value,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-    };
-    let response = match signed_cos_request(
-        &state,
-        &bucket,
-        reqwest::Method::GET,
-        &format!("/{full_key}"),
-        &BTreeMap::new(),
-        None,
-        None,
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err((status, message)) => return error_response(status, message),
-    };
-    if !response.status().is_success() {
-        let status = response.status();
-        return error_response(
-            if status == reqwest::StatusCode::NOT_FOUND {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::BAD_GATEWAY
-            },
-            format!("读取 COS 对象失败（HTTP {status}）。"),
-        );
+    match read_bucket_object_text(&state, &bucket, &raw_path).await {
+        Ok((clean_path, content)) => {
+            let urls = bucket
+                .build_urls(&clean_path, false)
+                .unwrap_or_else(|_| json!({}));
+            Json(json!({
+                "path": clean_path,
+                "content": content,
+                "full_key": urls["full_key"],
+                "cos_uri": urls["cos_uri"],
+                "origin_url": urls["origin_url"],
+                "cdn_url": urls["cdn_url"],
+                "public_url": urls["public_url"]
+            }))
+            .into_response()
+        }
+        Err((status, message)) => error_response(status, message),
     }
-    let content = response.text().await.unwrap_or_default();
-    let urls = bucket.build_urls(&clean_path, false).unwrap_or_else(|_| json!({}));
-    Json(json!({
-        "path": clean_path,
-        "content": content,
-        "full_key": urls["full_key"],
-        "cos_uri": urls["cos_uri"],
-        "origin_url": urls["origin_url"],
-        "cdn_url": urls["cdn_url"],
-        "public_url": urls["public_url"]
-    }))
-    .into_response()
 }
 
 async fn write_object_text(
@@ -2424,89 +2555,56 @@ async fn write_object_text(
     Path(bucket_id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let bucket = match fetch_bucket_by_id(&state.pool, bucket_id).await {
-        Ok(record) => record,
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
         Err((status, message)) => return error_response(status, message),
     };
+    let bucket =
+        match resolve_bucket_by_id_for_caller(&state.pool, bucket_id, &caller, PERMISSION_WRITE)
+            .await
+        {
+            Ok(record) => record,
+            Err((status, message)) => return error_response(status, message),
+        };
     if !bucket.allow_write {
         return error_response(
             StatusCode::FORBIDDEN,
             format!("存储桶「{}」未开放写入权限。", bucket.name),
         );
     }
-    let raw_path = payload.get("path").and_then(Value::as_str).unwrap_or("");
-    let content = payload.get("content").and_then(Value::as_str).unwrap_or("");
+    let raw_path = payload
+        .get("path")
+        .or_else(|| payload.get("key"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let content = payload
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let content_type = payload
         .get("content_type")
         .and_then(Value::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or("text/plain; charset=utf-8");
-    let clean_path = match normalize_relative_path(raw_path, false) {
-        Ok(value) => value,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-    };
-    let full_key = match bucket.full_key(&clean_path, false) {
-        Ok(value) => value,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-    };
-    let bytes = content.as_bytes().to_vec();
-    let size_bytes = bytes.len() as i64;
-    let response = match signed_cos_request(
-        &state,
-        &bucket,
-        reqwest::Method::PUT,
-        &format!("/{full_key}"),
-        &BTreeMap::new(),
-        Some(bytes),
-        Some(content_type),
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err((status, message)) => return error_response(status, message),
-    };
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return error_response(
-            StatusCode::BAD_GATEWAY,
-            format!("写入 COS 文本对象失败（HTTP {status}）：{body}"),
-        );
+        .unwrap_or("");
+    match write_bucket_object_text(&state, &bucket, raw_path, content, content_type).await {
+        Ok(result) => {
+            state
+                .record_audit(
+                    &bucket,
+                    Some(caller.user_id),
+                    "web",
+                    "edit",
+                    result["path"].as_str().unwrap_or(""),
+                    "",
+                    result["size_bytes"].as_i64().unwrap_or(0),
+                    true,
+                    "",
+                    json!({}),
+                )
+                .await;
+            Json(result).into_response()
+        }
+        Err((status, message)) => error_response(status, message),
     }
-    let etag = response
-        .headers()
-        .get(header::ETAG)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .trim_matches('"')
-        .to_string();
-    state
-        .record_audit(
-            &bucket,
-            caller_user_id(&headers),
-            "web",
-            "edit",
-            &clean_path,
-            "",
-            size_bytes,
-            true,
-            "",
-            json!({}),
-        )
-        .await;
-    let urls = bucket.build_urls(&clean_path, false).unwrap_or_else(|_| json!({}));
-    Json(json!({
-        "path": clean_path,
-        "full_key": full_key,
-        "etag": etag,
-        "size_bytes": size_bytes,
-        "content_type": content_type,
-        "origin_url": urls["origin_url"],
-        "cdn_url": urls["cdn_url"],
-        "public_url": urls["public_url"],
-        "cos_uri": urls["cos_uri"]
-    }))
-    .into_response()
 }
 
 async fn upload_object(
@@ -2515,180 +2613,225 @@ async fn upload_object(
     Path(bucket_id): Path<i64>,
     mut multipart: Multipart,
 ) -> Response {
-    let bucket = match fetch_bucket_by_id(&state.pool, bucket_id).await {
-        Ok(record) => record,
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
         Err((status, message)) => return error_response(status, message),
     };
+    let bucket =
+        match resolve_bucket_by_id_for_caller(&state.pool, bucket_id, &caller, PERMISSION_WRITE)
+            .await
+        {
+            Ok(record) => record,
+            Err((status, message)) => return error_response(status, message),
+        };
     if !bucket.allow_write {
         return error_response(
             StatusCode::FORBIDDEN,
             format!("存储桶「{}」未开放写入权限。", bucket.name),
         );
     }
+
     let mut target_dir = String::new();
     let mut relative_name = String::new();
     let mut file_bytes: Option<Vec<u8>> = None;
-    let mut content_type = String::new();
+    let mut file_part_content_type = String::new();
+    let mut explicit_content_type = String::new();
+    let mut acl = String::new();
+    let mut storage_class = String::new();
+    let mut cache_control = String::new();
+    let mut auto_purge_cdn = false;
+
     while let Ok(Some(field)) = multipart.next_field().await {
-        let name = field.name().unwrap_or_default().to_string();
-        if name == "path" {
-            target_dir = field.text().await.unwrap_or_default();
-        } else if name == "relative_path" {
-            relative_name = field.text().await.unwrap_or_default();
-        } else if name == "content_type" {
-            content_type = field.text().await.unwrap_or_default();
-        } else if name == "file" {
-            if relative_name.is_empty() {
-                relative_name = field.file_name().unwrap_or("upload.bin").to_string();
+        let field_name = field.name().unwrap_or_default().to_string();
+        match field_name.as_str() {
+            "path" => target_dir = field.text().await.unwrap_or_default(),
+            "relative_path" => relative_name = field.text().await.unwrap_or_default(),
+            "content_type" => explicit_content_type = field.text().await.unwrap_or_default(),
+            "acl" => acl = field.text().await.unwrap_or_default(),
+            "storage_class" => storage_class = field.text().await.unwrap_or_default(),
+            "cache_control" => cache_control = field.text().await.unwrap_or_default(),
+            "auto_purge_cdn" => {
+                let raw = field.text().await.unwrap_or_default();
+                auto_purge_cdn = matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true");
             }
-            if content_type.is_empty() {
-                content_type = field.content_type().unwrap_or("application/octet-stream").to_string();
+            "file" => {
+                if relative_name.trim().is_empty() {
+                    relative_name = field.file_name().unwrap_or("upload.bin").to_string();
+                }
+                if let Some(part_type) = field.content_type() {
+                    file_part_content_type = part_type.to_string();
+                }
+                match field.bytes().await {
+                    Ok(bytes) => file_bytes = Some(bytes.to_vec()),
+                    Err(error) => {
+                        return error_response(
+                            StatusCode::BAD_REQUEST,
+                            format!("读取上传文件内容失败：{error}"),
+                        );
+                    }
+                }
             }
-            if let Ok(bytes) = field.bytes().await {
-                file_bytes = Some(bytes.to_vec());
-            }
+            _ => {}
         }
     }
+
     let Some(bytes) = file_bytes else {
         return error_response(StatusCode::BAD_REQUEST, "请选择需要上传的文件。");
     };
-    let combined = if target_dir.trim().is_empty() {
-        relative_name
+    let target_path = match join_relative_path(&target_dir, &relative_name) {
+        Ok(path) => path,
+        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+    };
+    let content_type = if !explicit_content_type.trim().is_empty() {
+        explicit_content_type
     } else {
-        format!("{}/{}", target_dir.trim_end_matches('/'), relative_name)
-    };
-    let clean_path = match normalize_relative_path(&combined, false) {
-        Ok(value) => value,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-    };
-    let full_key = match bucket.full_key(&clean_path, false) {
-        Ok(value) => value,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
+        let guessed = guess_content_type(&target_path);
+        if guessed != "application/octet-stream" {
+            guessed.to_string()
+        } else if !file_part_content_type.trim().is_empty() {
+            file_part_content_type
+        } else {
+            guessed.to_string()
+        }
     };
     let size_bytes = bytes.len() as i64;
-    let response = match signed_cos_request(
+    if auto_purge_cdn && !bucket.cdn_domain.trim().is_empty() && bucket.cdn_refresh_enabled {
+        if let Err((status, message)) = check_cos_permission(
+            &state.pool,
+            &caller,
+            PERMISSION_CDN_REFRESH,
+            bucket.project_id,
+        )
+        .await
+        {
+            return error_response(status, message);
+        }
+    }
+
+    let mut result = match put_bucket_object_bytes(
         &state,
         &bucket,
-        reqwest::Method::PUT,
-        &format!("/{full_key}"),
-        &BTreeMap::new(),
-        Some(bytes),
-        Some(&content_type),
+        &target_path,
+        bytes,
+        PutObjectOptions {
+            content_type,
+            cache_control,
+            acl,
+            storage_class,
+            metadata: BTreeMap::new(),
+        },
     )
     .await
     {
-        Ok(result) => result,
+        Ok(uploaded) => uploaded,
         Err((status, message)) => return error_response(status, message),
     };
-    if !response.status().is_success() {
-        let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return error_response(
-            StatusCode::BAD_GATEWAY,
-            format!("上传 COS 对象失败（HTTP {status}）：{body}"),
-        );
+
+    let uploaded_path = result["path"].as_str().unwrap_or(&target_path).to_string();
+    let mut cdn_task_id = String::new();
+    if auto_purge_cdn && !bucket.cdn_domain.trim().is_empty() && bucket.cdn_refresh_enabled {
+        match trigger_bucket_cdn_refresh(
+            &state,
+            &bucket,
+            "url",
+            std::slice::from_ref(&uploaded_path),
+            "flush",
+            Some(caller.user_id),
+            "web",
+        )
+        .await
+        {
+            Ok(cdn_response) => {
+                cdn_task_id = cdn_response["task_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+            }
+            Err((status, message)) => return error_response(status, message),
+        }
     }
-    let etag = response
-        .headers()
-        .get(header::ETAG)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .trim_matches('"')
-        .to_string();
+
     state
         .record_audit(
             &bucket,
-            caller_user_id(&headers),
+            Some(caller.user_id),
             "web",
             "upload",
-            &clean_path,
+            &uploaded_path,
             "",
             size_bytes,
             true,
             "",
-            json!({ "mode": "server_proxy", "cdn_task_id": "" }),
+            json!({ "mode": "server_proxy", "cdn_task_id": cdn_task_id }),
         )
         .await;
-    let urls = bucket.build_urls(&clean_path, false).unwrap_or_else(|_| json!({}));
-    (
-        StatusCode::CREATED,
-        Json(json!({
-            "path": clean_path,
-            "full_key": full_key,
-            "etag": etag,
-            "size_bytes": size_bytes,
-            "content_type": content_type,
-            "origin_url": urls["origin_url"],
-            "cdn_url": urls["cdn_url"],
-            "public_url": urls["public_url"],
-            "cos_uri": urls["cos_uri"],
-            "cdn_task_id": ""
-        })),
-    )
-        .into_response()
+    if let Some(object) = result.as_object_mut() {
+        object.insert("cdn_task_id".to_string(), Value::String(cdn_task_id));
+    }
+    (StatusCode::CREATED, Json(result)).into_response()
 }
 
 async fn download_object(
     State(state): State<Arc<CosPluginState>>,
+    headers: HeaderMap,
     Path(bucket_id): Path<i64>,
     Query(query): Query<ObjectsQuery>,
 ) -> Response {
-    let bucket = match fetch_bucket_by_id(&state.pool, bucket_id).await {
-        Ok(record) => record,
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
         Err((status, message)) => return error_response(status, message),
     };
+    let bucket =
+        match resolve_bucket_by_id_for_caller(&state.pool, bucket_id, &caller, PERMISSION_VIEW)
+            .await
+        {
+            Ok(record) => record,
+            Err((status, message)) => return error_response(status, message),
+        };
     let raw_path = query.path.or(query.key).unwrap_or_default();
-    let clean_path = match normalize_relative_path(&raw_path, false) {
-        Ok(value) => value,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-    };
-    let full_key = match bucket.full_key(&clean_path, false) {
-        Ok(value) => value,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-    };
-    let response = match signed_cos_request(
-        &state,
-        &bucket,
-        reqwest::Method::GET,
-        &format!("/{full_key}"),
-        &BTreeMap::new(),
-        None,
-        None,
-    )
-    .await
-    {
-        Ok(result) => result,
-        Err((status, message)) => return error_response(status, message),
-    };
-    if !response.status().is_success() {
-        return error_response(StatusCode::NOT_FOUND, "下载 COS 对象失败或对象不存在。");
-    }
-    let content_type = response
+    let (clean_path, upstream_response) =
+        match download_bucket_object_response(&state, &bucket, &raw_path).await {
+            Ok(result) => result,
+            Err((status, message)) => return error_response(status, message),
+        };
+
+    let content_type = upstream_response
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
-        .unwrap_or("application/octet-stream")
-        .to_string();
-    let bytes = match response.bytes().await {
-        Ok(data) => data.to_vec(),
-        Err(error) => {
-            return error_response(
-                StatusCode::BAD_GATEWAY,
-                format!("读取 COS 下载流失败：{error}"),
-            );
-        }
-    };
+        .map(str::to_string)
+        .unwrap_or_else(|| guess_content_type(&clean_path).to_string());
+    let content_length = upstream_response
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+
     let file_name = clean_path.rsplit('/').next().unwrap_or("download.bin");
     let encoded_name = percent_encode(file_name);
     let mut response_headers = HeaderMap::new();
     if let Ok(value) = HeaderValue::from_str(&content_type) {
         response_headers.insert(header::CONTENT_TYPE, value);
     }
-    if let Ok(value) = HeaderValue::from_str(&format!("attachment; filename*=UTF-8''{encoded_name}"))
+    if let Some(length_text) = content_length {
+        if let Ok(value) = HeaderValue::from_str(&length_text) {
+            response_headers.insert(header::CONTENT_LENGTH, value);
+        }
+    }
+    if let Ok(value) =
+        HeaderValue::from_str(&format!("attachment; filename*=UTF-8''{encoded_name}"))
     {
         response_headers.insert(header::CONTENT_DISPOSITION, value);
     }
-    (StatusCode::OK, response_headers, bytes).into_response()
+
+    let body_stream = try_unfold(upstream_response, |mut response| async move {
+        match response.chunk().await {
+            Ok(Some(chunk)) => Ok(Some((chunk, response))),
+            Ok(None) => Ok(None),
+            Err(error) => Err(std::io::Error::other(error)),
+        }
+    });
+    (StatusCode::OK, response_headers, Body::from_stream(body_stream)).into_response()
 }
 
 #[derive(Deserialize)]
@@ -2717,93 +2860,167 @@ async fn presign_object(
     Path(bucket_id): Path<i64>,
     Json(payload): Json<PresignPayload>,
 ) -> Response {
-    let bucket = match fetch_bucket_by_id(&state.pool, bucket_id).await {
-        Ok(record) => record,
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
         Err((status, message)) => return error_response(status, message),
-    };
-    let account = match fetch_account_by_id(&state.pool, bucket.account_id).await {
-        Ok(record) => record,
-        Err((status, message)) => return error_response(status, message),
-    };
-    let secret_key = match state.decrypt_secret(&account.encrypted_secret_key).await {
-        Ok(value) => value,
-        Err((status, message)) => return error_response(status, message),
-    };
-    let clean_path = match normalize_relative_path(&payload.path, false) {
-        Ok(value) => value,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-    };
-    let full_key = match bucket.full_key(&clean_path, false) {
-        Ok(value) => value,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
     };
     let normalized_method = payload.method.trim().to_ascii_uppercase();
-    if !matches!(normalized_method.as_str(), "GET" | "PUT" | "HEAD") {
-        return error_response(
-            StatusCode::BAD_REQUEST,
-            format!("不支持的预签名 HTTP 方法：{}", payload.method),
-        );
-    }
-    let signed_url = match build_presigned_url_with_key(
-        &account.secret_id,
-        &secret_key,
+    let required_permission = if normalized_method == "PUT" {
+        PERMISSION_WRITE
+    } else {
+        PERMISSION_VIEW
+    };
+    let bucket = match resolve_bucket_by_id_for_caller(
+        &state.pool,
+        bucket_id,
+        &caller,
+        required_permission,
+    )
+    .await
+    {
+        Ok(record) => record,
+        Err((status, message)) => return error_response(status, message),
+    };
+    match presign_bucket_object(
+        &state,
         &bucket,
-        &full_key,
+        &payload.path,
         &normalized_method,
         payload.expires_seconds,
         &payload.download_filename,
-    ) {
-        Ok(url) => url,
-        Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
-    };
-    let urls = bucket.build_urls(&clean_path, false).unwrap_or_else(|_| json!({}));
-    state
-        .record_audit(
-            &bucket,
-            caller_user_id(&headers),
-            "web",
-            "presign",
-            &clean_path,
-            "",
-            0,
-            true,
-            "",
-            json!({
-                "method": normalized_method,
-                "expires_seconds": payload.expires_seconds
-            }),
-        )
-        .await;
-    Json(json!({
-        "path": clean_path,
-        "full_key": full_key,
-        "method": normalized_method,
-        "expires_seconds": payload.expires_seconds,
-        "signed_url": signed_url,
-        "origin_url": urls["origin_url"],
-        "cdn_url": urls["cdn_url"]
-    }))
-    .into_response()
+    )
+    .await
+    {
+        Ok(result) => {
+            state
+                .record_audit(
+                    &bucket,
+                    Some(caller.user_id),
+                    "web",
+                    "presign",
+                    result["path"].as_str().unwrap_or(""),
+                    "",
+                    0,
+                    true,
+                    "",
+                    json!({
+                        "method": result["method"],
+                        "expires_seconds": result["expires_seconds"]
+                    }),
+                )
+                .await;
+            Json(result).into_response()
+        }
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
 async fn issue_sts_credentials(
     State(state): State<Arc<CosPluginState>>,
+    headers: HeaderMap,
     Path(bucket_id): Path<i64>,
+    body: Option<Json<Value>>,
 ) -> Response {
-    let bucket = match fetch_bucket_by_id(&state.pool, bucket_id).await {
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let payload = body.map(|Json(value)| value).unwrap_or_else(|| json!({}));
+    let actions: Vec<String> = payload
+        .get("actions")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(|item| item.trim().to_ascii_lowercase())
+                .filter(|item| !item.is_empty())
+                .collect()
+        })
+        .filter(|items: &Vec<String>| !items.is_empty())
+        .unwrap_or_else(|| vec!["upload".to_string()]);
+
+    let required_permission = if actions.iter().any(|action| action == "delete") {
+        PERMISSION_DELETE
+    } else if actions.iter().any(|action| action == "upload") {
+        PERMISSION_WRITE
+    } else {
+        PERMISSION_VIEW
+    };
+
+    let bucket = match resolve_bucket_by_id_for_caller(
+        &state.pool,
+        bucket_id,
+        &caller,
+        required_permission,
+    )
+    .await
+    {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    Json(json!({
-        "bucket": bucket.bucket_name,
-        "region": bucket.region,
-        "tmp_secret_id": "",
-        "tmp_secret_key": "",
-        "session_token": "",
-        "duration_seconds": bucket.sts_max_duration_seconds,
-        "expired_time": Utc::now().timestamp() + i64::from(bucket.sts_max_duration_seconds)
-    }))
-    .into_response()
+    if actions.iter().any(|action| action == "upload") && !bucket.allow_write {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            format!("存储桶「{}」未开放写入权限。", bucket.name),
+        );
+    }
+    if actions.iter().any(|action| action == "delete") && !bucket.allow_delete {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            format!("存储桶「{}」未开放删除权限。", bucket.name),
+        );
+    }
+    let account = match fetch_account_by_id(&state.pool, bucket.account_id).await {
+        Ok(record) => record,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let secret_key = match resolve_account_secret_key(&state, &account).await {
+        Ok(value) => value,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let prefix = payload
+        .get("prefix")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let duration_seconds = payload
+        .get("duration_seconds")
+        .and_then(Value::as_i64)
+        .unwrap_or(900);
+
+    match issue_sts_credentials_remote(
+        &state.http_client,
+        &account,
+        &secret_key,
+        &bucket,
+        prefix,
+        &actions,
+        duration_seconds,
+    )
+    .await
+    {
+        Ok(result) => {
+            state
+                .record_audit(
+                    &bucket,
+                    Some(caller.user_id),
+                    "sts",
+                    "sts_issue",
+                    result["allow_prefix"].as_str().unwrap_or(""),
+                    "",
+                    0,
+                    true,
+                    "",
+                    json!({
+                        "actions": actions,
+                        "duration_seconds": result["duration_seconds"]
+                    }),
+                )
+                .await;
+            Json(result).into_response()
+        }
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
 async fn record_upload_complete(
@@ -2812,26 +3029,74 @@ async fn record_upload_complete(
     Path(bucket_id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let bucket = match fetch_bucket_by_id(&state.pool, bucket_id).await {
-        Ok(record) => record,
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
         Err((status, message)) => return error_response(status, message),
     };
+    let bucket =
+        match resolve_bucket_by_id_for_caller(&state.pool, bucket_id, &caller, PERMISSION_WRITE)
+            .await
+        {
+            Ok(record) => record,
+            Err((status, message)) => return error_response(status, message),
+        };
     let raw_path = payload.get("path").and_then(Value::as_str).unwrap_or("");
     let clean_path = match normalize_relative_path(raw_path, false) {
         Ok(value) => value,
         Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
     };
-    let size_bytes = payload.get("size_bytes").and_then(Value::as_i64).unwrap_or(0);
+    let size_bytes = payload
+        .get("size_bytes")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
     let etag = payload
         .get("etag")
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim_matches('"')
         .to_string();
+    let auto_purge_cdn = payload
+        .get("auto_purge_cdn")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut cdn_task_id = String::new();
+    if auto_purge_cdn && !bucket.cdn_domain.trim().is_empty() && bucket.cdn_refresh_enabled {
+        if let Err((status, message)) = check_cos_permission(
+            &state.pool,
+            &caller,
+            PERMISSION_CDN_REFRESH,
+            bucket.project_id,
+        )
+        .await
+        {
+            return error_response(status, message);
+        }
+        match trigger_bucket_cdn_refresh(
+            &state,
+            &bucket,
+            "url",
+            std::slice::from_ref(&clean_path),
+            "flush",
+            Some(caller.user_id),
+            "web",
+        )
+        .await
+        {
+            Ok(cdn_response) => {
+                cdn_task_id = cdn_response["task_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+            }
+            Err((status, message)) => return error_response(status, message),
+        }
+    }
+
     state
         .record_audit(
             &bucket,
-            caller_user_id(&headers),
+            Some(caller.user_id),
             "web",
             "upload",
             &clean_path,
@@ -2839,15 +3104,17 @@ async fn record_upload_complete(
             size_bytes,
             true,
             "",
-            json!({ "mode": "sts_direct", "etag": etag, "cdn_task_id": "" }),
+            json!({ "mode": "sts_direct", "etag": etag, "cdn_task_id": cdn_task_id }),
         )
         .await;
-    let urls = bucket.build_urls(&clean_path, false).unwrap_or_else(|_| json!({}));
+    let urls = bucket
+        .build_urls(&clean_path, false)
+        .unwrap_or_else(|_| json!({}));
     Json(json!({
         "path": clean_path,
         "etag": etag,
         "size_bytes": size_bytes,
-        "cdn_task_id": "",
+        "cdn_task_id": cdn_task_id,
         "full_key": urls["full_key"],
         "cos_uri": urls["cos_uri"],
         "origin_url": urls["origin_url"],
@@ -2863,52 +3130,97 @@ async fn refresh_cdn(
     Path(bucket_id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let bucket = match fetch_bucket_by_id(&state.pool, bucket_id).await {
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let bucket = match resolve_bucket_by_id_for_caller(
+        &state.pool,
+        bucket_id,
+        &caller,
+        PERMISSION_CDN_REFRESH,
+    )
+    .await
+    {
         Ok(record) => record,
         Err((status, message)) => return error_response(status, message),
     };
-    let operator_id = caller_user_id(&headers);
-    let targets = payload.get("targets").cloned().unwrap_or_else(|| json!([]));
-    let task_id = Uuid::now_v7().to_string();
-    let job_id: i64 = sqlx::query_scalar(
-        "INSERT INTO public.tencent_cos_costransferjob
-         (project_id, bucket_id, job_type, status, progress_percent, total_count, processed_count,
-          total_bytes, transferred_bytes, params_json, result_json, error_message, created_by_id,
-          created_at, finished_at)
-         VALUES ($1, $2, 'cdn_refresh', 'succeeded', 100, 1, 1, 0, 0, $3, $4, '', $5, NOW(), NOW())
-         RETURNING id::bigint",
+    let mode = payload
+        .get("mode")
+        .and_then(Value::as_str)
+        .unwrap_or("url");
+    let flush_type = payload
+        .get("flush_type")
+        .and_then(Value::as_str)
+        .unwrap_or("flush");
+    let targets: Vec<String> = match payload.get("targets") {
+        Some(Value::String(text)) => text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    };
+    match trigger_bucket_cdn_refresh(
+        &state,
+        &bucket,
+        mode,
+        &targets,
+        flush_type,
+        Some(caller.user_id),
+        "web",
     )
-    .bind(bucket.project_id)
-    .bind(bucket.id)
-    .bind(payload.clone())
-    .bind(json!({ "task_id": task_id, "targets": targets }))
-    .bind(operator_id)
-    .fetch_one(&state.pool)
     .await
-    .unwrap_or(0);
-    state
-        .record_audit(
-            &bucket,
-            operator_id,
-            "web",
-            "cdn_refresh",
-            "",
-            "",
-            0,
-            true,
-            "",
-            json!({ "task_id": task_id, "job_id": job_id }),
+    {
+        Ok(result) => Json(result).into_response(),
+        Err((status, message)) => error_response(status, message),
+    }
+}
+
+async fn fetch_job_json_by_id(
+    pool: &PgPool,
+    job_id: i64,
+) -> Result<(Option<i64>, Value), (StatusCode, String)> {
+    let row = sqlx::query(
+        "SELECT j.id::bigint AS id,
+                j.project_id::bigint AS project_id,
+                j.bucket_id::bigint AS bucket_id,
+                COALESCE(b.slug, '') AS bucket_slug,
+                COALESCE(b.name, '') AS bucket_name,
+                j.job_type, j.status, j.progress_percent, j.total_count, j.processed_count,
+                j.total_bytes::bigint AS total_bytes,
+                j.transferred_bytes::bigint AS transferred_bytes,
+                j.params_json, j.result_json, j.error_message,
+                j.created_by_id::bigint AS created_by_id,
+                COALESCE(u.first_name, '') AS operator_first_name,
+                COALESCE(u.username, '') AS operator_username,
+                COALESCE(u.avatar_file, '') AS operator_avatar_file,
+                j.created_at, j.finished_at
+         FROM public.tencent_cos_costransferjob j
+         LEFT JOIN public.tencent_cos_cosbucket b ON b.id = j.bucket_id
+         LEFT JOIN public.users_user u ON u.id = j.created_by_id
+         WHERE j.id = $1",
+    )
+    .bind(job_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("查询 COS 传输任务失败：{error}"),
         )
-        .await;
-    Json(json!({
-        "id": job_id,
-        "bucket": bucket.id,
-        "job_type": "cdn_refresh",
-        "status": "succeeded",
-        "task_id": task_id,
-        "targets": targets
-    }))
-    .into_response()
+    })?
+    .ok_or_else(|| (StatusCode::NOT_FOUND, "传输任务不存在。".to_string()))?;
+    let project_id: Option<i64> = row.try_get("project_id").ok().flatten();
+    Ok((project_id, format_job_row(&row)))
 }
 
 async fn import_from_file_center(
@@ -2917,12 +3229,93 @@ async fn import_from_file_center(
     Path(bucket_id): Path<i64>,
     Json(payload): Json<Value>,
 ) -> Response {
-    let bucket = match fetch_bucket_by_id(&state.pool, bucket_id).await {
-        Ok(record) => record,
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
         Err((status, message)) => return error_response(status, message),
     };
-    let operator_id = caller_user_id(&headers);
-    let inserted_id: i64 = match sqlx::query_scalar(
+    let bucket =
+        match resolve_bucket_by_id_for_caller(&state.pool, bucket_id, &caller, PERMISSION_WRITE)
+            .await
+        {
+            Ok(record) => record,
+            Err((status, message)) => return error_response(status, message),
+        };
+    if !bucket.allow_write {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            format!("存储桶「{}」未开放写入权限。", bucket.name),
+        );
+    }
+
+    let source_slug = payload
+        .get("source_slug")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let source_path = payload
+        .get("source_path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let target_prefix = payload
+        .get("target_prefix")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let target_key = payload
+        .get("target_key")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let acl = payload
+        .get("acl")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let storage_class = payload
+        .get("storage_class")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let cache_control = payload
+        .get("cache_control")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let auto_purge_cdn = payload
+        .get("auto_purge_cdn")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let run_async = payload
+        .get("async")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if auto_purge_cdn && !bucket.cdn_domain.trim().is_empty() && bucket.cdn_refresh_enabled {
+        if let Err((status, message)) = check_cos_permission(
+            &state.pool,
+            &caller,
+            PERMISSION_CDN_REFRESH,
+            bucket.project_id,
+        )
+        .await
+        {
+            return error_response(status, message);
+        }
+    }
+
+    let params_json = json!({
+        "source_slug": source_slug,
+        "source_path": source_path,
+        "target_prefix": target_prefix,
+        "target_key": target_key,
+        "acl": acl,
+        "storage_class": storage_class,
+        "cache_control": cache_control,
+        "auto_purge_cdn": auto_purge_cdn
+    });
+
+    let job_id: i64 = match sqlx::query_scalar(
         "INSERT INTO public.tencent_cos_costransferjob
          (project_id, bucket_id, job_type, status, progress_percent, total_count, processed_count,
           total_bytes, transferred_bytes, params_json, result_json, error_message, created_by_id,
@@ -2932,8 +3325,8 @@ async fn import_from_file_center(
     )
     .bind(bucket.project_id)
     .bind(bucket.id)
-    .bind(&payload)
-    .bind(operator_id)
+    .bind(&params_json)
+    .bind(caller.user_id)
     .fetch_one(&state.pool)
     .await
     {
@@ -2945,40 +3338,71 @@ async fn import_from_file_center(
             );
         }
     };
-    get_job(State(state), Path(inserted_id)).await
+
+    let import_params = FileCenterImportParams {
+        source_slug,
+        source_path,
+        target_prefix,
+        target_key,
+        acl,
+        storage_class,
+        cache_control,
+        auto_purge_cdn,
+        operator_id: Some(caller.user_id),
+        source_channel: "web".to_string(),
+        job_id: Some(job_id),
+    };
+
+    if run_async {
+        let initial_job = match fetch_job_json_by_id(&state.pool, job_id).await {
+            Ok((_, job_json)) => job_json,
+            Err((status, message)) => return error_response(status, message),
+        };
+        let background_state = Arc::clone(&state);
+        let background_bucket = bucket.clone();
+        let background_headers = headers.clone();
+        tokio::spawn(async move {
+            let _ = execute_file_center_import(
+                &background_state,
+                &background_bucket,
+                import_params,
+                Some(&background_headers),
+            )
+            .await;
+        });
+        return (StatusCode::ACCEPTED, Json(initial_job)).into_response();
+    }
+
+    if let Err((status, message)) =
+        execute_file_center_import(&state, &bucket, import_params, Some(&headers)).await
+    {
+        return error_response(status, message);
+    }
+    match fetch_job_json_by_id(&state.pool, job_id).await {
+        Ok((_, job_json)) => (StatusCode::CREATED, Json(job_json)).into_response(),
+        Err((status, message)) => error_response(status, message),
+    }
 }
 
-async fn list_file_center_sources(State(state): State<Arc<CosPluginState>>) -> Response {
-    let rows = sqlx::query(
-        "SELECT id::bigint AS id, name, slug, driver, base_url, public_url_prefix,
-                allow_write, allow_delete, is_default
-         FROM public.file_center_filesource
-         WHERE enabled = TRUE
-         ORDER BY is_default DESC, name ASC, id ASC",
-    )
-    .fetch_all(&state.pool)
-    .await;
-    match rows {
-        Ok(items) => {
-            let sources: Vec<Value> = items
-                .into_iter()
-                .map(|row| {
-                    json!({
-                        "id": row.try_get::<i64, _>("id").unwrap_or_default(),
-                        "name": row.try_get::<String, _>("name").unwrap_or_default(),
-                        "slug": row.try_get::<String, _>("slug").unwrap_or_default(),
-                        "driver": row.try_get::<String, _>("driver").unwrap_or_default(),
-                        "base_url": row.try_get::<String, _>("base_url").unwrap_or_default(),
-                        "public_url_prefix": row.try_get::<String, _>("public_url_prefix").unwrap_or_default(),
-                        "allow_write": row.try_get::<bool, _>("allow_write").unwrap_or(true),
-                        "allow_delete": row.try_get::<bool, _>("allow_delete").unwrap_or(true),
-                        "is_default": row.try_get::<bool, _>("is_default").unwrap_or(false)
-                    })
-                })
-                .collect();
+async fn list_file_center_sources(
+    State(state): State<Arc<CosPluginState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err((status, message)) = authenticate_http_request(&state, &headers).await {
+        return error_response(status, message);
+    }
+    match call_host_file_center_service(&state, "list_sources", json!({}), Some(&headers)).await {
+        Ok(Value::Array(sources)) => {
             Json(json!({ "available": true, "sources": sources })).into_response()
         }
-        Err(_) => Json(json!({ "available": false, "sources": [] })).into_response(),
+        Ok(Value::Object(map)) => {
+            let sources = map
+                .get("sources")
+                .cloned()
+                .unwrap_or_else(|| Value::Array(Vec::new()));
+            Json(json!({ "available": true, "sources": sources })).into_response()
+        }
+        _ => Json(json!({ "available": false, "sources": [] })).into_response(),
     }
 }
 
@@ -3022,34 +3446,85 @@ fn format_job_row(row: &sqlx::postgres::PgRow) -> Value {
 
 async fn list_jobs(
     State(state): State<Arc<CosPluginState>>,
+    headers: HeaderMap,
     Query(query): Query<JobListQuery>,
 ) -> Response {
-    let rows = match sqlx::query(
-        "SELECT j.id::bigint AS id,
-                j.project_id::bigint AS project_id,
-                j.bucket_id::bigint AS bucket_id,
-                COALESCE(b.slug, '') AS bucket_slug,
-                COALESCE(b.name, '') AS bucket_name,
-                j.job_type, j.status, j.progress_percent, j.total_count, j.processed_count,
-                j.total_bytes::bigint AS total_bytes,
-                j.transferred_bytes::bigint AS transferred_bytes,
-                j.params_json, j.result_json, j.error_message,
-                j.created_by_id::bigint AS created_by_id,
-                COALESCE(u.first_name, '') AS operator_first_name,
-                COALESCE(u.username, '') AS operator_username,
-                COALESCE(u.avatar_file, '') AS operator_avatar_file,
-                j.created_at, j.finished_at
-         FROM public.tencent_cos_costransferjob j
-         LEFT JOIN public.tencent_cos_cosbucket b ON b.id = j.bucket_id
-         LEFT JOIN public.users_user u ON u.id = j.created_by_id
-         WHERE ($1::bigint IS NULL OR j.bucket_id = $1)
-         ORDER BY j.created_at DESC, j.id DESC
-         LIMIT 100",
-    )
-    .bind(query.bucket_id)
-    .fetch_all(&state.pool)
-    .await
-    {
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Some(bucket_id) = query.bucket_id {
+        if let Err((status, message)) =
+            resolve_bucket_by_id_for_caller(&state.pool, bucket_id, &caller, PERMISSION_VIEW).await
+        {
+            return error_response(status, message);
+        }
+    }
+    let is_manager = match has_cos_permission(&state.pool, &caller, PERMISSION_MANAGE, None).await {
+        Ok(flag) => flag,
+        Err((status, message)) => return error_response(status, message),
+    };
+    let rows = if is_manager {
+        sqlx::query(
+            "SELECT j.id::bigint AS id,
+                    j.project_id::bigint AS project_id,
+                    j.bucket_id::bigint AS bucket_id,
+                    COALESCE(b.slug, '') AS bucket_slug,
+                    COALESCE(b.name, '') AS bucket_name,
+                    j.job_type, j.status, j.progress_percent, j.total_count, j.processed_count,
+                    j.total_bytes::bigint AS total_bytes,
+                    j.transferred_bytes::bigint AS transferred_bytes,
+                    j.params_json, j.result_json, j.error_message,
+                    j.created_by_id::bigint AS created_by_id,
+                    COALESCE(u.first_name, '') AS operator_first_name,
+                    COALESCE(u.username, '') AS operator_username,
+                    COALESCE(u.avatar_file, '') AS operator_avatar_file,
+                    j.created_at, j.finished_at
+             FROM public.tencent_cos_costransferjob j
+             LEFT JOIN public.tencent_cos_cosbucket b ON b.id = j.bucket_id
+             LEFT JOIN public.users_user u ON u.id = j.created_by_id
+             WHERE ($1::bigint IS NULL OR j.bucket_id = $1)
+             ORDER BY j.created_at DESC, j.id DESC
+             LIMIT 100",
+        )
+        .bind(query.bucket_id)
+        .fetch_all(&state.pool)
+        .await
+    } else {
+        let project_ids = match get_user_accessible_project_ids(&state.pool, &caller).await {
+            Ok(ids) => ids,
+            Err((status, message)) => return error_response(status, message),
+        };
+        sqlx::query(
+            "SELECT j.id::bigint AS id,
+                    j.project_id::bigint AS project_id,
+                    j.bucket_id::bigint AS bucket_id,
+                    COALESCE(b.slug, '') AS bucket_slug,
+                    COALESCE(b.name, '') AS bucket_name,
+                    j.job_type, j.status, j.progress_percent, j.total_count, j.processed_count,
+                    j.total_bytes::bigint AS total_bytes,
+                    j.transferred_bytes::bigint AS transferred_bytes,
+                    j.params_json, j.result_json, j.error_message,
+                    j.created_by_id::bigint AS created_by_id,
+                    COALESCE(u.first_name, '') AS operator_first_name,
+                    COALESCE(u.username, '') AS operator_username,
+                    COALESCE(u.avatar_file, '') AS operator_avatar_file,
+                    j.created_at, j.finished_at
+             FROM public.tencent_cos_costransferjob j
+             LEFT JOIN public.tencent_cos_cosbucket b ON b.id = j.bucket_id
+             LEFT JOIN public.users_user u ON u.id = j.created_by_id
+             WHERE ($1::bigint IS NULL OR j.bucket_id = $1)
+               AND (j.project_id IS NULL OR j.project_id = ANY($2))
+             ORDER BY j.created_at DESC, j.id DESC
+             LIMIT 100",
+        )
+        .bind(query.bucket_id)
+        .bind(&project_ids)
+        .fetch_all(&state.pool)
+        .await
+    };
+
+    let rows = match rows {
         Ok(items) => items,
         Err(error) => {
             return error_response(
@@ -3064,42 +3539,23 @@ async fn list_jobs(
 
 async fn get_job(
     State(state): State<Arc<CosPluginState>>,
+    headers: HeaderMap,
     Path(job_id): Path<i64>,
 ) -> Response {
-    let row = match sqlx::query(
-        "SELECT j.id::bigint AS id,
-                j.project_id::bigint AS project_id,
-                j.bucket_id::bigint AS bucket_id,
-                COALESCE(b.slug, '') AS bucket_slug,
-                COALESCE(b.name, '') AS bucket_name,
-                j.job_type, j.status, j.progress_percent, j.total_count, j.processed_count,
-                j.total_bytes::bigint AS total_bytes,
-                j.transferred_bytes::bigint AS transferred_bytes,
-                j.params_json, j.result_json, j.error_message,
-                j.created_by_id::bigint AS created_by_id,
-                COALESCE(u.first_name, '') AS operator_first_name,
-                COALESCE(u.username, '') AS operator_username,
-                COALESCE(u.avatar_file, '') AS operator_avatar_file,
-                j.created_at, j.finished_at
-         FROM public.tencent_cos_costransferjob j
-         LEFT JOIN public.tencent_cos_cosbucket b ON b.id = j.bucket_id
-         LEFT JOIN public.users_user u ON u.id = j.created_by_id
-         WHERE j.id = $1",
-    )
-    .bind(job_id)
-    .fetch_optional(&state.pool)
-    .await
-    {
-        Ok(Some(record)) => record,
-        Ok(None) => return error_response(StatusCode::NOT_FOUND, "传输任务不存在。"),
-        Err(error) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("查询 COS 传输任务失败：{error}"),
-            );
-        }
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
+        Err((status, message)) => return error_response(status, message),
     };
-    Json(format_job_row(&row)).into_response()
+    let (project_id, job_json) = match fetch_job_json_by_id(&state.pool, job_id).await {
+        Ok(record) => record,
+        Err((status, message)) => return error_response(status, message),
+    };
+    if let Err((status, message)) =
+        check_cos_permission(&state.pool, &caller, PERMISSION_VIEW, project_id).await
+    {
+        return error_response(status, message);
+    }
+    Json(job_json).into_response()
 }
 
 #[derive(Deserialize, Default)]
@@ -3110,33 +3566,104 @@ struct AuditLogQuery {
 
 async fn list_audit_logs(
     State(state): State<Arc<CosPluginState>>,
+    headers: HeaderMap,
     Query(query): Query<AuditLogQuery>,
 ) -> Response {
+    let caller = match authenticate_http_request(&state, &headers).await {
+        Ok(user) => user,
+        Err((status, message)) => return error_response(status, message),
+    };
     let action_filter = query.action.as_deref().unwrap_or("").trim();
-    let rows = match sqlx::query(
-        "SELECT l.id::bigint AS id,
-                l.project_id::bigint AS project_id,
-                l.bucket_id::bigint AS bucket_id,
-                l.bucket_slug,
-                l.operator_id::bigint AS operator_id,
-                COALESCE(u.first_name, '') AS operator_first_name,
-                COALESCE(u.username, '') AS operator_username,
-                COALESCE(u.avatar_file, '') AS operator_avatar_file,
-                l.source_channel, l.action, l.object_key, l.target_key,
-                l.size_bytes::bigint AS size_bytes,
-                l.succeeded, l.error_message, l.extra_json, l.created_at
-         FROM public.tencent_cos_cosauditlog l
-         LEFT JOIN public.users_user u ON u.id = l.operator_id
-         WHERE ($1::bigint IS NULL OR l.bucket_id = $1)
-           AND ($2::text = '' OR l.action = $2)
-         ORDER BY l.created_at DESC, l.id DESC
-         LIMIT 200",
-    )
-    .bind(query.bucket_id)
-    .bind(action_filter)
-    .fetch_all(&state.pool)
-    .await
-    {
+
+    let rows = if let Some(bucket_id) = query.bucket_id {
+        if let Err((status, message)) =
+            resolve_bucket_by_id_for_caller(&state.pool, bucket_id, &caller, PERMISSION_VIEW).await
+        {
+            return error_response(status, message);
+        }
+        sqlx::query(
+            "SELECT l.id::bigint AS id,
+                    l.project_id::bigint AS project_id,
+                    l.bucket_id::bigint AS bucket_id,
+                    l.bucket_slug,
+                    l.operator_id::bigint AS operator_id,
+                    COALESCE(u.first_name, '') AS operator_first_name,
+                    COALESCE(u.username, '') AS operator_username,
+                    COALESCE(u.avatar_file, '') AS operator_avatar_file,
+                    l.source_channel, l.action, l.object_key, l.target_key,
+                    l.size_bytes::bigint AS size_bytes,
+                    l.succeeded, l.error_message, l.extra_json, l.created_at
+             FROM public.tencent_cos_cosauditlog l
+             LEFT JOIN public.users_user u ON u.id = l.operator_id
+             WHERE l.bucket_id = $1
+               AND ($2::text = '' OR l.action = $2)
+             ORDER BY l.created_at DESC, l.id DESC
+             LIMIT 200",
+        )
+        .bind(bucket_id)
+        .bind(action_filter)
+        .fetch_all(&state.pool)
+        .await
+    } else {
+        let is_manager =
+            match has_cos_permission(&state.pool, &caller, PERMISSION_MANAGE, None).await {
+                Ok(flag) => flag,
+                Err((status, message)) => return error_response(status, message),
+            };
+        if is_manager {
+            sqlx::query(
+                "SELECT l.id::bigint AS id,
+                        l.project_id::bigint AS project_id,
+                        l.bucket_id::bigint AS bucket_id,
+                        l.bucket_slug,
+                        l.operator_id::bigint AS operator_id,
+                        COALESCE(u.first_name, '') AS operator_first_name,
+                        COALESCE(u.username, '') AS operator_username,
+                        COALESCE(u.avatar_file, '') AS operator_avatar_file,
+                        l.source_channel, l.action, l.object_key, l.target_key,
+                        l.size_bytes::bigint AS size_bytes,
+                        l.succeeded, l.error_message, l.extra_json, l.created_at
+                 FROM public.tencent_cos_cosauditlog l
+                 LEFT JOIN public.users_user u ON u.id = l.operator_id
+                 WHERE ($1::text = '' OR l.action = $1)
+                 ORDER BY l.created_at DESC, l.id DESC
+                 LIMIT 200",
+            )
+            .bind(action_filter)
+            .fetch_all(&state.pool)
+            .await
+        } else {
+            let project_ids = match get_user_accessible_project_ids(&state.pool, &caller).await {
+                Ok(ids) => ids,
+                Err((status, message)) => return error_response(status, message),
+            };
+            sqlx::query(
+                "SELECT l.id::bigint AS id,
+                        l.project_id::bigint AS project_id,
+                        l.bucket_id::bigint AS bucket_id,
+                        l.bucket_slug,
+                        l.operator_id::bigint AS operator_id,
+                        COALESCE(u.first_name, '') AS operator_first_name,
+                        COALESCE(u.username, '') AS operator_username,
+                        COALESCE(u.avatar_file, '') AS operator_avatar_file,
+                        l.source_channel, l.action, l.object_key, l.target_key,
+                        l.size_bytes::bigint AS size_bytes,
+                        l.succeeded, l.error_message, l.extra_json, l.created_at
+                 FROM public.tencent_cos_cosauditlog l
+                 LEFT JOIN public.users_user u ON u.id = l.operator_id
+                 WHERE (l.project_id IS NULL OR l.project_id = ANY($1))
+                   AND ($2::text = '' OR l.action = $2)
+                 ORDER BY l.created_at DESC, l.id DESC
+                 LIMIT 200",
+            )
+            .bind(&project_ids)
+            .bind(action_filter)
+            .fetch_all(&state.pool)
+            .await
+        }
+    };
+
+    let rows = match rows {
         Ok(items) => items,
         Err(error) => {
             return error_response(
@@ -3180,353 +3707,47 @@ async fn list_audit_logs(
     Json(Value::Array(items)).into_response()
 }
 
-async fn internal_execute_component(
-    State(state): State<Arc<CosPluginState>>,
-    headers: HeaderMap,
-    Path(component_code): Path<String>,
-    Json(body): Json<Value>,
-) -> Response {
-    let inputs = body.get("inputs").cloned().unwrap_or_else(|| json!({}));
-    match component_code.as_str() {
-        "cos_presign" => {
-            let bucket = match fetch_bucket_by_reference(
-                &state.pool,
-                inputs.get("bucket_id").and_then(Value::as_i64),
-                inputs.get("bucket_slug").and_then(Value::as_str),
-            )
-            .await
-            {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            let path = inputs
-                .get("object_path")
-                .or_else(|| inputs.get("path"))
-                .or_else(|| inputs.get("key"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            presign_object(
-                State(state),
-                headers,
-                Path(bucket.id),
-                Json(PresignPayload {
-                    path,
-                    method: "GET".to_string(),
-                    expires_seconds: 3600,
-                    download_filename: String::new(),
-                }),
-            )
-            .await
-        }
-        "cos_upload" | "cos_download" | "cos_manage" | "cos_cdn_refresh" => {
-            Json(json!({ "ok": true, "component": component_code, "inputs": inputs })).into_response()
-        }
-        other => error_response(
-            StatusCode::NOT_FOUND,
-            format!("未知腾讯云 COS 组件：{other}"),
-        ),
-    }
-}
-
-async fn internal_call_mcp(
-    State(state): State<Arc<CosPluginState>>,
-    headers: HeaderMap,
-    Path(tool_name): Path<String>,
-    Json(body): Json<Value>,
-) -> Response {
-    let arguments = body.get("arguments").cloned().unwrap_or_else(|| json!({}));
-    match tool_name.as_str() {
-        "cos_list_buckets" => {
-            list_buckets(
-                State(state),
-                Query(ScopeListQuery {
-                    project_id: arguments.get("project_id").and_then(Value::as_i64),
-                    include_disabled: None,
-                    scope: None,
-                }),
-            )
-            .await
-        }
-        "cos_get_presigned_url" => {
-            let bucket = match fetch_bucket_by_reference(
-                &state.pool,
-                arguments.get("bucket_id").and_then(Value::as_i64),
-                arguments.get("bucket_slug").and_then(Value::as_str),
-            )
-            .await
-            {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            let path = arguments
-                .get("path")
-                .or_else(|| arguments.get("key"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            presign_object(
-                State(state),
-                headers,
-                Path(bucket.id),
-                Json(PresignPayload {
-                    path,
-                    method: arguments
-                        .get("method")
-                        .and_then(Value::as_str)
-                        .unwrap_or("GET")
-                        .to_string(),
-                    expires_seconds: arguments
-                        .get("expires_seconds")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(3600),
-                    download_filename: String::new(),
-                }),
-            )
-            .await
-        }
-        "cos_list_objects" => {
-            let bucket = match fetch_bucket_by_reference(
-                &state.pool,
-                arguments.get("bucket_id").and_then(Value::as_i64),
-                arguments.get("bucket_slug").and_then(Value::as_str),
-            )
-            .await
-            {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            list_objects(
-                State(state),
-                Path(bucket.id),
-                Query(ObjectsQuery {
-                    path: arguments.get("path").and_then(Value::as_str).map(str::to_string),
-                    prefix: arguments.get("prefix").and_then(Value::as_str).map(str::to_string),
-                    key: None,
-                    search: arguments.get("search").and_then(Value::as_str).map(str::to_string),
-                    continuation_token: None,
-                    max_keys: arguments.get("max_keys").and_then(Value::as_u64).map(|v| v as usize),
-                }),
-            )
-            .await
-        }
-        "cos_head_object" => {
-            let bucket = match fetch_bucket_by_reference(
-                &state.pool,
-                arguments.get("bucket_id").and_then(Value::as_i64),
-                arguments.get("bucket_slug").and_then(Value::as_str),
-            )
-            .await
-            {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            head_object(
-                State(state),
-                Path(bucket.id),
-                Query(ObjectsQuery {
-                    path: arguments.get("path").and_then(Value::as_str).map(str::to_string),
-                    key: arguments.get("key").and_then(Value::as_str).map(str::to_string),
-                    ..Default::default()
-                }),
-            )
-            .await
-        }
-        "cos_read_text" => {
-            let bucket = match fetch_bucket_by_reference(
-                &state.pool,
-                arguments.get("bucket_id").and_then(Value::as_i64),
-                arguments.get("bucket_slug").and_then(Value::as_str),
-            )
-            .await
-            {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            read_object_text(
-                State(state),
-                Path(bucket.id),
-                Query(ObjectsQuery {
-                    path: arguments.get("path").and_then(Value::as_str).map(str::to_string),
-                    key: arguments.get("key").and_then(Value::as_str).map(str::to_string),
-                    ..Default::default()
-                }),
-            )
-            .await
-        }
-        "cos_write_text" => {
-            let bucket = match fetch_bucket_by_reference(
-                &state.pool,
-                arguments.get("bucket_id").and_then(Value::as_i64),
-                arguments.get("bucket_slug").and_then(Value::as_str),
-            )
-            .await
-            {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            write_object_text(State(state), headers, Path(bucket.id), Json(arguments)).await
-        }
-        "cos_cdn_refresh" => {
-            let bucket = match fetch_bucket_by_reference(
-                &state.pool,
-                arguments.get("bucket_id").and_then(Value::as_i64),
-                arguments.get("bucket_slug").and_then(Value::as_str),
-            )
-            .await
-            {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            refresh_cdn(State(state), headers, Path(bucket.id), Json(arguments)).await
-        }
-        other => error_response(
-            StatusCode::NOT_FOUND,
-            format!("未知腾讯云 COS MCP 工具：{other}"),
-        ),
-    }
-}
-
-async fn internal_call_service(
-    State(state): State<Arc<CosPluginState>>,
-    headers: HeaderMap,
-    Path(service_name): Path<String>,
-    Json(body): Json<Value>,
-) -> Response {
-    let method = body
-        .get("method")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let payload = body.get("payload").cloned().unwrap_or_else(|| json!({}));
-    match (service_name.as_str(), method) {
-        ("tencent_cos.storage", "list_buckets") => {
-            list_buckets(
-                State(state),
-                Query(ScopeListQuery {
-                    project_id: payload.get("project_id").and_then(Value::as_i64),
-                    include_disabled: None,
-                    scope: None,
-                }),
-            )
-            .await
-        }
-        ("tencent_cos.storage", "presign") => {
-            let bucket = match fetch_bucket_by_reference(
-                &state.pool,
-                payload.get("bucket_id").and_then(Value::as_i64),
-                payload.get("bucket_slug").and_then(Value::as_str),
-            )
-            .await
-            {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            let path = payload
-                .get("path")
-                .or_else(|| payload.get("key"))
-                .or_else(|| payload.get("object_key"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let http_method = payload
-                .get("method")
-                .and_then(Value::as_str)
-                .unwrap_or("GET")
-                .to_string();
-            let expires_seconds = payload
-                .get("expires_seconds")
-                .and_then(Value::as_i64)
-                .unwrap_or(3600);
-            presign_object(
-                State(state),
-                headers,
-                Path(bucket.id),
-                Json(PresignPayload {
-                    path,
-                    method: http_method,
-                    expires_seconds,
-                    download_filename: String::new(),
-                }),
-            )
-            .await
-        }
-        ("tencent_cos.storage", "cdn_refresh") => {
-            let bucket = match fetch_bucket_by_reference(
-                &state.pool,
-                payload.get("bucket_id").and_then(Value::as_i64),
-                payload.get("bucket_slug").and_then(Value::as_str),
-            )
-            .await
-            {
-                Ok(record) => record,
-                Err((status, message)) => return error_response(status, message),
-            };
-            refresh_cdn(State(state), headers, Path(bucket.id), Json(payload)).await
-        }
-        _ => error_response(
-            StatusCode::NOT_FOUND,
-            format!("未知腾讯云 COS 跨插件服务调用：{service_name}.{method}"),
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, HashSet};
+
+    use axum::http::Request;
+    use sqlx::postgres::PgPoolOptions;
+    use tower::ServiceExt;
+
     use super::*;
+    use crate::auth::{
+        PluginAccessPolicy, PluginActionRule, decode_caller_username, evaluate_cos_permission,
+        extract_required_user_id, parse_project_cos_binding, verify_internal_token,
+    };
+    use crate::internal::supported_storage_service_methods;
+    use crate::signing::{
+        evaluate_cors_ready, map_saz_to_maz_storage_class, parse_acl_grants_xml,
+        parse_cors_rules_xml, parse_cos_error_xml, parse_object_versions_xml,
+        parse_remote_buckets_xml,
+    };
+    use crate::tc3::{
+        build_scoped_sts_actions, build_sts_policy_json, extract_bucket_app_id, normalize_sts_host,
+        resolve_cdn_targets_for_bucket,
+    };
 
-    #[test]
-    fn masks_secret_id_and_builds_urls() {
-        assert_eq!(mask_secret_id("AKID1234567890ABCD"), "AKID12****ABCD");
-        assert_eq!(mask_secret_id("short"), "*****");
-        assert_eq!(
-            build_cos_object_url("gem-cdn-1303022607", "ap-shanghai", "gem/v1/app.apk").unwrap(),
-            "https://gem-cdn-1303022607.cos.ap-shanghai.myqcloud.com/gem/v1/app.apk"
-        );
-        assert!(build_cos_object_url("bucket", "ap-shanghai", "../etc/passwd").is_err());
-    }
-
-    #[test]
-    fn signs_cos_v5_presigned_url_and_serializes_without_secret_key() {
+    fn sample_bucket(endpoint_mode: &str) -> CosBucketRow {
         let now = Utc::now();
-        let account = CosAccountRow {
-            id: 1,
+        CosBucketRow {
+            id: 7,
             project_id: Some(1),
-            project_name: "宝石特攻队".to_string(),
-            name: "宝石特攻队 COS".to_string(),
-            slug: "gem-cos".to_string(),
-            app_id: String::new(),
-            secret_id: "AKIDTEST123456".to_string(),
-            encrypted_secret_key: "enc::ciphertext".to_string(),
-            default_region: "ap-shanghai".to_string(),
-            sts_endpoint: String::new(),
-            enabled: true,
-            description: String::new(),
-            bucket_count: 1,
-            created_at: now,
-            updated_at: now,
-        };
-        let account_json = account.to_api_json();
-        assert_eq!(account_json["scope"], json!("project"));
-        assert_eq!(account_json["has_secret_key"], json!(true));
-        assert_eq!(account_json["secret_id_masked"], json!("AKIDTE****3456"));
-        assert!(account_json.get("secret_key").is_none());
-        assert!(account_json.get("encrypted_secret_key").is_none());
-
-        let bucket = CosBucketRow {
-            id: 1,
-            project_id: Some(1),
-            project_name: "宝石特攻队".to_string(),
-            account_id: 1,
-            account_name: "宝石特攻队 COS".to_string(),
+            project_name: "演示项目".to_string(),
+            account_id: 2,
+            account_name: "演示账号".to_string(),
             account_project_id: Some(1),
-            name: "cdn".to_string(),
+            name: "发布桶".to_string(),
             slug: "gem-cos-cdn".to_string(),
             bucket_name: "gem-cdn-1303022607".to_string(),
             region: "ap-shanghai".to_string(),
-            endpoint_mode: "public".to_string(),
-            root_prefix: String::new(),
+            endpoint_mode: endpoint_mode.to_string(),
+            root_prefix: "gem".to_string(),
             custom_domain: String::new(),
-            cdn_domain: String::new(),
+            cdn_domain: "https://cdn.example.com".to_string(),
             cdn_refresh_enabled: true,
             default_acl: "default".to_string(),
             default_storage_class: "STANDARD".to_string(),
@@ -3540,18 +3761,568 @@ mod tests {
             description: String::new(),
             created_at: now,
             updated_at: now,
-        };
-        let presigned = build_presigned_url_with_key(
-            &account.secret_id,
-            "SECRETKEYTEST",
+        }
+    }
+
+    fn lazy_test_state(internal_token: &str) -> Arc<CosPluginState> {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://test:test@127.0.0.1:5432/test")
+            .unwrap();
+        Arc::new(CosPluginState::new(
+            pool,
+            String::new(),
+            internal_token.to_string(),
+        ))
+    }
+
+    #[test]
+    fn verifies_tc3_hmac_sha256_signing_vector() {
+        let payload = r#"{"Limit":1,"Filters":[{"Values":["未命名"],"Name":"instance-name"}]}"#;
+        let bundle = sign_tc3_request(
+            "TEST_TC3_SECRET_ID",
+            "TEST_TC3_SECRET_KEY",
+            "cvm",
+            "cvm.tencentcloudapi.com",
+            "DescribeInstances",
+            payload,
+            1_551_113_065,
+        )
+        .unwrap();
+
+        assert_eq!(bundle.date, "2019-02-25");
+        assert_eq!(bundle.credential_scope, "2019-02-25/cvm/tc3_request");
+        assert!(bundle.canonical_request.starts_with(
+            "POST\n/\n\ncontent-type:application/json; charset=utf-8\nhost:cvm.tencentcloudapi.com\nx-tc-action:describeinstances\n\ncontent-type;host;x-tc-action\n"
+        ));
+        assert!(bundle
+            .string_to_sign
+            .starts_with("TC3-HMAC-SHA256\n1551113065\n2019-02-25/cvm/tc3_request\n"));
+        assert_eq!(
+            bundle.signature,
+            "0a685bc730dc876904da13d9a5eb08f60e424769b727cf3529149ec3751e066a"
+        );
+        assert_eq!(
+            bundle.authorization,
+            "TC3-HMAC-SHA256 Credential=TEST_TC3_SECRET_ID/2019-02-25/cvm/tc3_request, SignedHeaders=content-type;host;x-tc-action, Signature=0a685bc730dc876904da13d9a5eb08f60e424769b727cf3529149ec3751e066a"
+        );
+
+        let sts_bundle = sign_tc3_request(
+            "TEST_TC3_SECRET_ID",
+            "TEST_TC3_SECRET_KEY",
+            "sts",
+            "sts.tencentcloudapi.com",
+            "GetFederationToken",
+            "{}",
+            1_551_113_065,
+        )
+        .unwrap();
+        assert_eq!(
+            sts_bundle.signature,
+            "ccfd76093b83c6be523bd6cb76b3bc6f8b8c53bb3da4be3e7a2e962111d4d70b"
+        );
+        assert_eq!(sts_bundle.credential_scope, "2019-02-25/sts/tc3_request");
+
+        let cdn_bundle = sign_tc3_request(
+            "TEST_TC3_SECRET_ID",
+            "TEST_TC3_SECRET_KEY",
+            "cdn",
+            "cdn.tencentcloudapi.com",
+            "PurgeUrlsCache",
+            r#"{"Urls":["https://cdn.example.com/a.txt"]}"#,
+            1_700_000_000,
+        )
+        .unwrap();
+        assert_eq!(
+            cdn_bundle.signature,
+            "ef77d4dbae6ec1263763bb7ee778b165ffeae62865dfbd7f87d6c4e1ce71ab06"
+        );
+        assert!(sign_tc3_request("", "key", "sts", "sts.tencentcloudapi.com", "A", "{}", 1).is_err());
+    }
+
+    #[test]
+    fn verifies_sts_policy_actions_and_cdn_target_resolution() {
+        let upload_actions = build_scoped_sts_actions(&["upload".to_string()]).unwrap();
+        assert!(upload_actions.contains(&"name/cos:PutObject".to_string()));
+        assert!(upload_actions.contains(&"name/cos:UploadPart".to_string()));
+        assert!(build_scoped_sts_actions(&["invalid".to_string()]).is_err());
+
+        assert_eq!(
+            extract_bucket_app_id("gem-cdn-1303022607", "").unwrap(),
+            "1303022607"
+        );
+        assert_eq!(
+            extract_bucket_app_id("custom-bucket", "1258000000").unwrap(),
+            "1258000000"
+        );
+        assert!(extract_bucket_app_id("custom-bucket", "").is_err());
+
+        let policy = build_sts_policy_json(
+            "gem-cdn-1303022607",
+            "ap-shanghai",
+            "1303022607",
+            "gem/apk/*",
+            &upload_actions,
+        );
+        assert_eq!(policy["version"], json!("2.0"));
+        assert_eq!(
+            policy["statement"][0]["resource"][0],
+            json!("qcs::cos:ap-shanghai:uid/1303022607:gem-cdn-1303022607/gem/apk/*")
+        );
+
+        assert_eq!(normalize_sts_host(""), "sts.tencentcloudapi.com");
+        assert_eq!(
+            normalize_sts_host("https://sts.internal.tencentcloudapi.com/"),
+            "sts.internal.tencentcloudapi.com"
+        );
+
+        let bucket = sample_bucket("public");
+        let resolved_urls = resolve_cdn_targets_for_bucket(
             &bucket,
-            "v1/app.zip",
+            &[
+                "apk/v1.apk".to_string(),
+                "https://cdn.example.com/custom/a.txt".to_string(),
+            ],
+            "url",
+        )
+        .unwrap();
+        assert_eq!(
+            resolved_urls,
+            vec![
+                "https://cdn.example.com/gem/apk/v1.apk",
+                "https://cdn.example.com/custom/a.txt"
+            ]
+        );
+        let resolved_paths =
+            resolve_cdn_targets_for_bucket(&bucket, &["apk/prod".to_string()], "path").unwrap();
+        assert_eq!(resolved_paths, vec!["https://cdn.example.com/gem/apk/prod/"]);
+    }
+
+    #[test]
+    fn verifies_cos_v5_signing_and_endpoint_hostnames() {
+        assert_eq!(
+            sample_bucket("public").cos_host(),
+            "gem-cdn-1303022607.cos.ap-shanghai.myqcloud.com"
+        );
+        assert_eq!(
+            sample_bucket("internal").cos_host(),
+            "gem-cdn-1303022607.cos-internal.ap-shanghai.tencentcos.cn"
+        );
+        assert_eq!(
+            sample_bucket("accelerate").cos_host(),
+            "gem-cdn-1303022607.cos.accelerate.myqcloud.com"
+        );
+
+        let mut query_params = BTreeMap::new();
+        query_params.insert("list-type".to_string(), "2".to_string());
+        query_params.insert("prefix".to_string(), "gem/".to_string());
+        let mut headers = BTreeMap::new();
+        headers.insert(
+            "Host".to_string(),
+            "gem-cdn-1303022607.cos.ap-shanghai.myqcloud.com".to_string(),
+        );
+        let (authorization, key_time, header_list, param_list, signature) =
+            build_cos_v5_authorization_at(
+                "TEST_COS_KEY_ID",
+                "TEST_COS_SECRET",
+                "GET",
+                "/",
+                &query_params,
+                &headers,
+                1_700_000_000,
+                300,
+            )
+            .unwrap();
+        assert_eq!(key_time, "1700000000;1700000300");
+        assert_eq!(header_list, "host");
+        assert_eq!(param_list, "list-type;prefix");
+        assert_eq!(signature, "6e1b5b06a22a11f484783e2027d68b14fc2db022");
+        assert!(authorization.contains("q-sign-algorithm=sha1"));
+        assert!(authorization.contains("q-url-param-list=list-type;prefix"));
+        assert!(authorization.contains("q-signature=6e1b5b06a22a11f484783e2027d68b14fc2db022"));
+
+        let bucket = sample_bucket("public");
+        let presigned = build_presigned_url_with_key(
+            "TEST_COS_KEY_ID",
+            "TEST_COS_SECRET",
+            &bucket,
+            "gem/v1/app.zip",
             "GET",
             3600,
-            "",
+            "release.zip",
         )
         .unwrap();
         assert!(presigned.contains("q-sign-algorithm=sha1"));
-        assert!(presigned.contains("q-signature="));
+        assert!(presigned.contains("response-content-disposition="));
+    }
+
+    #[test]
+    fn verifies_batch_delete_xml_md5_and_xml_parsers() {
+        assert_eq!(
+            compute_content_md5_base64(b""),
+            "1B2M2Y8AsgTpgAmY7PhCfg=="
+        );
+        assert_eq!(
+            compute_content_md5_base64(b"hello"),
+            "XUFAKrxLKna5cZ2REBfFkg=="
+        );
+
+        let keys = vec!["dir/a&b.txt".to_string(), "dir/<tag>.bin".to_string()];
+        let delete_xml = build_batch_delete_xml(&keys);
+        assert_eq!(
+            delete_xml,
+            "<Delete><Quiet>true</Quiet><Object><Key>dir/a&amp;b.txt</Key></Object><Object><Key>dir/&lt;tag&gt;.bin</Key></Object></Delete>"
+        );
+        assert_eq!(compute_content_md5_base64(delete_xml.as_bytes()).len(), 24);
+        assert_eq!(
+            crate::signing::unescape_xml("&amp;lt;tag&amp;gt;"),
+            "&lt;tag&gt;"
+        );
+        assert_eq!(
+            crate::signing::build_complete_multipart_xml(&[
+                (1, "etag-1".to_string()),
+                (2, "\"etag-2\"".to_string())
+            ]),
+            "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>&quot;etag-1&quot;</ETag></Part><Part><PartNumber>2</PartNumber><ETag>&quot;etag-2&quot;</ETag></Part></CompleteMultipartUpload>"
+        );
+        assert_eq!(
+            guess_content_type("release/app.apk"),
+            "application/vnd.android.package-archive"
+        );
+        assert_eq!(
+            guess_content_type("config/manifest.json"),
+            "application/json; charset=utf-8"
+        );
+
+        let cors_xml = build_cors_xml(&["https://console.example.com".to_string()]);
+        let rules = parse_cors_rules_xml(&cors_xml);
+        assert_eq!(rules.len(), 1);
+        assert!(evaluate_cors_ready(&rules, "https://console.example.com"));
+        assert!(!evaluate_cors_ready(&rules, "https://other.example.com"));
+
+        let acl_xml = r#"<AccessControlPolicy><AccessControlList><Grant><Grantee><URI>http://cam.qcloud.com/groups/global/AllUsers</URI></Grantee><Permission>READ</Permission></Grant></AccessControlList></AccessControlPolicy>"#;
+        assert_eq!(parse_acl_grants_xml(acl_xml), "public-read");
+
+        let error_xml = r#"<Error><Code>SAZOperationNotSupportOnMAZBucket</Code><Message>MAZ required</Message></Error>"#;
+        assert_eq!(
+            parse_cos_error_xml(error_xml),
+            (
+                "SAZOperationNotSupportOnMAZBucket".to_string(),
+                "MAZ required".to_string()
+            )
+        );
+        assert_eq!(
+            map_saz_to_maz_storage_class("STANDARD"),
+            Some("MAZ_STANDARD")
+        );
+        assert_eq!(
+            map_saz_to_maz_storage_class("STANDARD_IA"),
+            Some("MAZ_STANDARD_IA")
+        );
+        assert_eq!(
+            map_saz_to_maz_storage_class("INTELLIGENT_TIERING"),
+            Some("MAZ_INTELLIGENT_TIERING")
+        );
+        assert_eq!(map_saz_to_maz_storage_class("ARCHIVE"), None);
+    }
+
+    #[test]
+    fn verifies_remote_bucket_and_version_dto_fields() {
+        let remote_xml = r#"<ListAllMyBucketsResult><Buckets><Bucket><Name>gem-cdn-1303022607</Name><Location>ap-shanghai</Location><CreationDate>2025-01-01T00:00:00Z</CreationDate></Bucket></Buckets></ListAllMyBucketsResult>"#;
+        let parsed_buckets = parse_remote_buckets_xml(remote_xml, "ap-guangzhou");
+        assert_eq!(parsed_buckets.len(), 1);
+        assert_eq!(parsed_buckets[0]["bucket_name"], json!("gem-cdn-1303022607"));
+        assert!(parsed_buckets[0].get("name").is_none());
+        assert_eq!(parsed_buckets[0]["region"], json!("ap-shanghai"));
+        assert_eq!(
+            parsed_buckets[0]["creation_date"],
+            json!("2025-01-01T00:00:00Z")
+        );
+
+        let versions_xml = r#"<ListVersionsResult><Version><Key>gem/v1.txt</Key><VersionId>ver-001</VersionId><IsLatest>true</IsLatest><LastModified>2025-02-01T10:00:00.000Z</LastModified><ETag>"abc123"</ETag><Size>512</Size><StorageClass>STANDARD</StorageClass></Version><Version><Key>gem/other.txt</Key><VersionId>ver-999</VersionId><IsLatest>true</IsLatest><Size>10</Size></Version></ListVersionsResult>"#;
+        let versions = parse_object_versions_xml(versions_xml, "gem/v1.txt");
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0]["version_id"], json!("ver-001"));
+        assert_eq!(versions[0]["is_latest"], json!(true));
+        assert_eq!(versions[0]["size"], json!(512));
+        assert_eq!(versions[0]["etag"], json!("abc123"));
+        assert_eq!(versions[0]["storage_class"], json!("STANDARD"));
+        assert!(versions[0]["mtime_ms"].as_i64().unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn masks_secret_id_and_blocks_path_traversal() {
+        assert_eq!(mask_secret_id("AKID1234567890ABCD"), "AKID12****ABCD");
+        assert_eq!(mask_secret_id("short"), "*****");
+        assert_eq!(
+            build_cos_object_url("gem-cdn-1303022607", "ap-shanghai", "gem/v1/app.apk").unwrap(),
+            "https://gem-cdn-1303022607.cos.ap-shanghai.myqcloud.com/gem/v1/app.apk"
+        );
+        assert!(build_cos_object_url("bucket", "ap-shanghai", "../etc/passwd").is_err());
+        assert!(normalize_relative_path("a/\0evil", false).is_err());
+    }
+
+    #[test]
+    fn verifies_auth_headers_percent_decoding_and_rbac_matrix() {
+        let mut headers = HeaderMap::new();
+        assert!(extract_required_user_id(&headers).is_err());
+        assert!(verify_internal_token(&headers, "").is_err());
+        assert!(verify_internal_token(&headers, "secret-token").is_err());
+
+        headers.insert(
+            "x-tasknexus-plugin-token",
+            HeaderValue::from_static("wrong-token"),
+        );
+        assert!(verify_internal_token(&headers, "secret-token").is_err());
+        headers.insert(
+            "x-tasknexus-plugin-token",
+            HeaderValue::from_static("secret-token"),
+        );
+        assert!(verify_internal_token(&headers, "secret-token").is_ok());
+
+        headers.insert("x-tasknexus-user-id", HeaderValue::from_static("42"));
+        headers.insert(
+            "x-tasknexus-username",
+            HeaderValue::from_static("%E6%9E%97%E7%BA%AF%E6%9D%B0"),
+        );
+        assert_eq!(extract_required_user_id(&headers).unwrap(), 42);
+        assert_eq!(decode_caller_username(&headers), "林纯杰");
+
+        let reporter = CallerContext {
+            user_id: 10,
+            username: "reporter".to_string(),
+            platform_role: "REPORTER".to_string(),
+            is_superuser: false,
+        };
+        let developer = CallerContext {
+            user_id: 11,
+            username: "developer".to_string(),
+            platform_role: "DEVELOPER".to_string(),
+            is_superuser: false,
+        };
+        let maintainer = CallerContext {
+            user_id: 12,
+            username: "maintainer".to_string(),
+            platform_role: "MAINTAINER".to_string(),
+            is_superuser: false,
+        };
+        let owner = CallerContext {
+            user_id: 1,
+            username: "owner".to_string(),
+            platform_role: "OWNER".to_string(),
+            is_superuser: false,
+        };
+        let empty_policy = PluginAccessPolicy::default();
+        let empty_matrix = HashMap::new();
+
+        assert!(evaluate_cos_permission(&reporter, None, PERMISSION_VIEW, &empty_policy, &empty_matrix).is_err());
+        assert!(evaluate_cos_permission(&reporter, Some("REPORTER"), PERMISSION_VIEW, &empty_policy, &empty_matrix).is_ok());
+        assert!(evaluate_cos_permission(&reporter, Some("REPORTER"), PERMISSION_WRITE, &empty_policy, &empty_matrix).is_err());
+        assert!(evaluate_cos_permission(&developer, Some("DEVELOPER"), PERMISSION_WRITE, &empty_policy, &empty_matrix).is_ok());
+        assert!(evaluate_cos_permission(&developer, Some("DEVELOPER"), PERMISSION_CDN_REFRESH, &empty_policy, &empty_matrix).is_ok());
+        assert!(evaluate_cos_permission(&developer, Some("DEVELOPER"), PERMISSION_DELETE, &empty_policy, &empty_matrix).is_err());
+        assert!(evaluate_cos_permission(&maintainer, Some("MAINTAINER"), PERMISSION_DELETE, &empty_policy, &empty_matrix).is_ok());
+        assert!(evaluate_cos_permission(&maintainer, Some("MAINTAINER"), PERMISSION_MANAGE, &empty_policy, &empty_matrix).is_err());
+        assert!(evaluate_cos_permission(&owner, None, PERMISSION_MANAGE, &empty_policy, &empty_matrix).is_ok());
+
+        let mut action_permissions = HashMap::new();
+        action_permissions.insert(
+            PERMISSION_DELETE.to_string(),
+            PluginActionRule {
+                allowed_roles: HashSet::new(),
+                allowed_user_ids: [11i64].into_iter().collect(),
+            },
+        );
+        let override_policy = PluginAccessPolicy {
+            allowed_roles: HashSet::new(),
+            allowed_user_ids: HashSet::new(),
+            action_permissions,
+        };
+        assert!(evaluate_cos_permission(&developer, Some("DEVELOPER"), PERMISSION_DELETE, &override_policy, &empty_matrix).is_ok());
+        assert!(evaluate_cos_permission(&maintainer, Some("MAINTAINER"), PERMISSION_DELETE, &override_policy, &empty_matrix).is_err());
+
+        let binding = parse_project_cos_binding(&json!({
+            "default_bucket_id": 5,
+            "default_prefix": "/gem/release/",
+            "allowed_global_bucket_ids": [1, "2", 1],
+            "default_cdn_refresh_enabled": false
+        }));
+        assert_eq!(binding.default_bucket_id, Some(5));
+        assert_eq!(binding.default_prefix, "gem/release");
+        assert_eq!(binding.allowed_global_bucket_ids, vec![1, 2]);
+        assert!(!binding.default_cdn_refresh_enabled);
+    }
+
+    #[test]
+    fn verifies_manifest_and_storage_service_methods() {
+        let methods = supported_storage_service_methods();
+        for required_method in [
+            "list_buckets",
+            "put_bytes",
+            "put_file_path",
+            "put_stream",
+            "get_bytes",
+            "open_stream",
+            "head_object",
+            "list_objects",
+            "delete_object",
+            "copy_object",
+            "get_presigned_url",
+            "get_public_url",
+            "issue_sts_token",
+            "purge_cdn",
+            "read_text",
+            "write_text",
+            "upload_bytes",
+            "download_bytes",
+            "delete_prefix",
+            "get_sts_credentials",
+            "resolve_bucket",
+            "presign",
+            "cdn_refresh",
+        ] {
+            assert!(
+                methods.contains(&required_method),
+                "缺少跨插件服务方法：{required_method}"
+            );
+        }
+
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        assert_eq!(manifest["id"], json!("tencent_cos"));
+        assert_eq!(manifest["permissions"].as_object().unwrap().len(), 5);
+        assert_eq!(manifest["permission_groups"].as_array().unwrap().len(), 1);
+        assert_eq!(manifest["components"].as_array().unwrap().len(), 5);
+        assert_eq!(manifest["mcp_tools"].as_array().unwrap().len(), 7);
+        assert_eq!(manifest["cleanup_providers"].as_array().unwrap().len(), 2);
+        assert_eq!(manifest["services"], json!(["tencent_cos.storage"]));
+
+        for tool in manifest["mcp_tools"].as_array().unwrap() {
+            assert!(
+                tool["input_schema"]["properties"].is_object(),
+                "MCP 工具缺少 properties：{}",
+                tool["name"]
+            );
+        }
+        let write_tool = manifest["mcp_tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "cos_write_text")
+            .unwrap();
+        assert!(write_tool["input_schema"]["properties"].get("path").is_some());
+        assert_eq!(
+            write_tool["input_schema"]["required"],
+            json!(["path", "content"])
+        );
+    }
+
+    #[tokio::test]
+    async fn verifies_router_fail_closed_auth_and_internal_token_enforcement() {
+        let state = lazy_test_state("internal-test-token");
+        let router = build_router(state);
+
+        let health_response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_internal/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health_response.status(), StatusCode::OK);
+
+        let unauth_manifest = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_internal/manifest")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_manifest.status(), StatusCode::UNAUTHORIZED);
+
+        let auth_manifest = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_internal/manifest")
+                    .header("x-tasknexus-plugin-token", "internal-test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_manifest.status(), StatusCode::OK);
+
+        let unauth_cleanup = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_internal/cleanup/providers")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_cleanup.status(), StatusCode::UNAUTHORIZED);
+
+        let auth_cleanup = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_internal/cleanup/providers")
+                    .header("x-tasknexus-plugin-token", "internal-test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_cleanup.status(), StatusCode::OK);
+
+        let unauth_http = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/tencent-cos/buckets")
+                    .header("x-tasknexus-plugin-token", "internal-test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_http.status(), StatusCode::UNAUTHORIZED);
+
+        let unauth_mcp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/mcp/cos_list_buckets/call")
+                    .header("x-tasknexus-plugin-token", "internal-test-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"arguments":{}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_mcp.status(), StatusCode::UNAUTHORIZED);
+
+        let unknown_service_method = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_internal/services/tencent_cos.storage/call")
+                    .header("x-tasknexus-plugin-token", "internal-test-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"method":"unknown_method","payload":{}}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown_service_method.status(), StatusCode::NOT_FOUND);
     }
 }
