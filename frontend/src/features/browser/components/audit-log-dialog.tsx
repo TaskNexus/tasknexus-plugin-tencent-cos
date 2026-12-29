@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/react-query'
-import { Badge, Dialog, Loading, formatDateTime } from '@tasknexus/plugin-sdk'
+import { Avatar, Badge, Dialog, Loading, formatDateTime } from '@tasknexus/plugin-sdk'
 import { formatFileSize, tencentCosApi, tencentCosKeys } from '@/service/tencent-cos'
 
 type AuditLogDialogProps = {
@@ -64,7 +64,19 @@ export function AuditLogDialog({ open, bucketId, onClose }: AuditLogDialogProps)
                   <td className="whitespace-nowrap px-2.5 py-2 tabular-nums text-text-tertiary">
                     {formatDateTime(log.created_at)}
                   </td>
-                  <td className="whitespace-nowrap px-2.5 py-2 text-text-primary">{log.operator_name}</td>
+                  <td className="whitespace-nowrap px-2.5 py-2 text-text-primary">
+                    <span className="inline-flex items-center gap-1.5">
+                      {log.operator ? (
+                        <Avatar
+                          name={log.operator_name}
+                          src={log.operator_avatar_url}
+                          size={16}
+                          className="rounded-full"
+                        />
+                      ) : null}
+                      <span>{log.operator_name}</span>
+                    </span>
+                  </td>
                   <td className="whitespace-nowrap px-2.5 py-2">
                     <Badge tone="gray">{log.source_channel}</Badge>
                   </td>

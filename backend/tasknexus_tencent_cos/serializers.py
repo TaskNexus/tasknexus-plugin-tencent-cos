@@ -3,6 +3,7 @@ from __future__ import annotations
 from rest_framework import serializers
 
 from plugin_system.crypto import encrypt_secret
+from plugin_system.sdk.avatars import UserAvatarUrlField
 from users.display import get_user_display_name
 
 from .models import CosAccount, CosAuditLog, CosBucket, CosTransferJob
@@ -196,6 +197,7 @@ class CosTransferJobSerializer(serializers.ModelSerializer):
     bucket_slug = serializers.SerializerMethodField()
     bucket_name = serializers.SerializerMethodField()
     operator_name = serializers.SerializerMethodField()
+    operator_avatar_url = UserAvatarUrlField(source="created_by")
 
     class Meta:
         model = CosTransferJob
@@ -216,6 +218,7 @@ class CosTransferJobSerializer(serializers.ModelSerializer):
             "result_json",
             "error_message",
             "operator_name",
+            "operator_avatar_url",
             "created_at",
             "finished_at",
         ]
@@ -232,6 +235,7 @@ class CosTransferJobSerializer(serializers.ModelSerializer):
 
 class CosAuditLogSerializer(serializers.ModelSerializer):
     operator_name = serializers.SerializerMethodField()
+    operator_avatar_url = UserAvatarUrlField(source="operator")
 
     class Meta:
         model = CosAuditLog
@@ -242,6 +246,7 @@ class CosAuditLogSerializer(serializers.ModelSerializer):
             "bucket_slug",
             "operator",
             "operator_name",
+            "operator_avatar_url",
             "source_channel",
             "action",
             "object_key",

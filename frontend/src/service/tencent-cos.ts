@@ -227,6 +227,7 @@ export type CosTransferJob = {
   result_json: Record<string, unknown>
   error_message: string
   operator_name: string
+  operator_avatar_url?: string
   created_at: string
   finished_at: string | null
 }
@@ -238,6 +239,7 @@ export type CosAuditLogItem = {
   bucket_slug: string
   operator: number | null
   operator_name: string
+  operator_avatar_url?: string
   source_channel: string
   action: string
   object_key: string
