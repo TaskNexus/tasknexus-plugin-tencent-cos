@@ -6,3 +6,5 @@ frontend/dist/
 dist/*.tnpkg
 dist/registry.json
 .DS_Store
+target/
+bin/

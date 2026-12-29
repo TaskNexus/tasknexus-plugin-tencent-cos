@@ -1,7 +1,7 @@
 {
   "id": "tencent_cos",
   "name": "腾讯云 COS",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "腾讯云对象存储（COS）与 CDN 刷新预热统一管理插件：支持平台全局与项目独立多账号凭证、多存储桶接入、CORS 检测与一键配置、STS 浏览器大文件分片直传、预签名临时分享与扫码下载、在线预览编辑、文件中心内网直转、工作流原生组件与参数控件、跨插件存储服务及 AI MCP 工具。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-tencent-cos",
@@ -25,7 +25,8 @@
     "entry": "tasknexus_tencent_cos.plugin:TencentCosPlugin",
     "app_label": "tencent_cos",
     "python_path": "backend",
-    "requirements": "backend/requirements.txt"
+    "requirements": "backend/requirements.txt",
+    "binary": "bin/tasknexus-plugin-tencent-cos-worker"
   },
   "frontend": {
     "entry": "frontend/dist/index.js",
@@ -33,5 +34,131 @@
       "frontend/dist/style.css"
     ],
     "public": false
-  }
+  },
+  "runtime": "http_worker",
+  "permissions": {
+    "tencent_cos.view": "REPORTER",
+    "tencent_cos.write": "DEVELOPER",
+    "tencent_cos.delete": "MAINTAINER",
+    "tencent_cos.cdn_refresh": "DEVELOPER",
+    "tencent_cos.manage": "OWNER"
+  },
+  "services": [
+    "tencent_cos.storage"
+  ],
+  "api_mounts": [
+    "/api/tencent-cos"
+  ],
+  "components": [
+    {
+      "code": "cos_upload",
+      "name": "上传对象到 COS",
+      "category": "DevOps",
+      "version": "1.0.0",
+      "description": "将文本、URL 或文件中心产物上传至 COS 存储桶"
+    },
+    {
+      "code": "cos_download",
+      "name": "从 COS 下载对象",
+      "category": "DevOps",
+      "version": "1.0.0",
+      "description": "从 COS 存储桶读取对象内容"
+    },
+    {
+      "code": "cos_manage",
+      "name": "管理 COS 对象",
+      "category": "DevOps",
+      "version": "1.0.0",
+      "description": "执行对象复制、移动、删除与列举"
+    },
+    {
+      "code": "cos_presign",
+      "name": "生成 COS 预签名链接",
+      "category": "DevOps",
+      "version": "1.0.0",
+      "description": "为私有对象生成临时签名访问 URL"
+    },
+    {
+      "code": "cos_cdn_refresh",
+      "name": "刷新腾讯云 CDN",
+      "category": "DevOps",
+      "version": "1.0.0",
+      "description": "按 URL 或目录提交腾讯云 CDN 刷新任务"
+    }
+  ],
+  "mcp_tools": [
+    {
+      "name": "cos_list_buckets",
+      "description": "列出已配置的腾讯云 COS 存储桶",
+      "input_schema": {
+        "type": "object"
+      }
+    },
+    {
+      "name": "cos_list_objects",
+      "description": "按前缀列出存储桶内对象",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "bucket_id"
+        ]
+      }
+    },
+    {
+      "name": "cos_head_object",
+      "description": "查询 COS 对象元信息",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "bucket_id",
+          "key"
+        ]
+      }
+    },
+    {
+      "name": "cos_read_text",
+      "description": "读取 COS 文本对象内容",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "bucket_id",
+          "key"
+        ]
+      }
+    },
+    {
+      "name": "cos_get_presigned_url",
+      "description": "生成 COS 对象预签名访问链接",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "bucket_id",
+          "key"
+        ]
+      }
+    },
+    {
+      "name": "cos_write_text",
+      "description": "将文本写入 COS 对象",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "bucket_id",
+          "key",
+          "content"
+        ]
+      }
+    },
+    {
+      "name": "cos_cdn_refresh",
+      "description": "提交腾讯云 CDN 缓存刷新任务",
+      "input_schema": {
+        "type": "object",
+        "required": [
+          "bucket_id",
+          "targets"
+        ]
+      }
+    }
+  ]
 }
