@@ -1,7 +1,7 @@
 {
   "id": "tencent_cos",
   "name": "腾讯云 COS",
-  "version": "1.2.5",
+  "version": "1.2.6",
   "description": "腾讯云对象存储（COS）与 CDN 刷新预热统一管理插件：支持平台全局与项目独立多账号凭证、多存储桶接入、CORS 检测与一键配置、STS 浏览器大文件分片直传、预签名临时分享与扫码下载、在线预览编辑、文件中心内网直转、工作流原生组件与参数控件、跨插件存储服务及 AI MCP 工具。",
   "author": "TaskNexus",
   "homepage": "https://github.com/TaskNexus/tasknexus-plugin-tencent-cos",
@@ -121,7 +121,7 @@
       "code": "cos_upload",
       "name": "上传与同步到 COS",
       "category": "腾讯云 COS",
-      "version": "1.2.5",
+      "version": "1.2.6",
       "description": "从内网文件中心、HTTP URL 或内联文本上传对象到腾讯云 COS，并支持自动触发 CDN 刷新。",
       "inputs_schema": {
         "type": "object",
@@ -228,7 +228,7 @@
       "code": "cos_download",
       "name": "从 COS 下载对象",
       "category": "腾讯云 COS",
-      "version": "1.2.5",
+      "version": "1.2.6",
       "description": "读取腾讯云 COS 文本配置到流程变量，或将云端对象转存至内网文件中心。",
       "inputs_schema": {
         "type": "object",
@@ -288,7 +288,7 @@
       "code": "cos_manage",
       "name": "COS 对象管理",
       "category": "腾讯云 COS",
-      "version": "1.2.5",
+      "version": "1.2.6",
       "description": "在工作流中执行腾讯云 COS 对象的列举、复制、移动归档与按前缀清理。",
       "inputs_schema": {
         "type": "object",
@@ -346,7 +346,7 @@
       "code": "cos_presign",
       "name": "生成 COS 预签名链接",
       "category": "腾讯云 COS",
-      "version": "1.2.5",
+      "version": "1.2.6",
       "description": "为私有桶或分发对象生成有时效性的预签名下载/上传链接。",
       "inputs_schema": {
         "type": "object",
@@ -403,7 +403,7 @@
       "code": "cos_cdn_refresh",
       "name": "腾讯云 CDN 刷新预热",
       "category": "腾讯云 COS",
-      "version": "1.2.5",
+      "version": "1.2.6",
       "description": "触发腾讯云 CDN URL 刷新、目录刷新或热门资源预热。",
       "inputs_schema": {
         "type": "object",

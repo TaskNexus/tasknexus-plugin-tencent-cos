@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod cleanup;
 pub mod cos;
+pub mod deletion;
 pub mod internal;
 pub mod signing;
 pub mod tc3;
@@ -27,6 +28,8 @@ use tower::Layer;
 use tower_http::cors::CorsLayer;
 use tower_http::normalize_path::{NormalizePath, NormalizePathLayer};
 use uuid::Uuid;
+
+pub use deletion::ensure_fk_on_delete_policies;
 
 use crate::auth::{
     CallerContext, PERMISSION_CDN_REFRESH, PERMISSION_DELETE, PERMISSION_MANAGE, PERMISSION_VIEW,
@@ -546,7 +549,7 @@ pub fn build_presigned_url_with_key(
     Ok(format!("https://{host}/{encoded_key}?{authorization}{extra_query}"))
 }
 
-async fn authenticate_http_request(
+pub(crate) async fn authenticate_http_request(
     state: &CosPluginState,
     headers: &HeaderMap,
 ) -> Result<CallerContext, (StatusCode, String)> {
@@ -627,7 +630,7 @@ pub(crate) async fn fetch_bucket_by_id(
     })
 }
 
-async fn resolve_bucket_by_id_for_caller(
+pub(crate) async fn resolve_bucket_by_id_for_caller(
     pool: &PgPool,
     bucket_id: i64,
     caller: &CallerContext,
@@ -969,7 +972,7 @@ pub fn build_router(state: Arc<CosPluginState>) -> Router {
             get(get_account)
                 .put(update_account)
                 .patch(update_account)
-                .delete(delete_account),
+                .delete(deletion::delete_account),
         )
         .route(
             "/api/tencent-cos/accounts/{account_id}/test",
@@ -988,7 +991,7 @@ pub fn build_router(state: Arc<CosPluginState>) -> Router {
             get(get_bucket)
                 .put(update_bucket)
                 .patch(update_bucket)
-                .delete(delete_bucket),
+                .delete(deletion::delete_bucket),
         )
         .route(
             "/api/tencent-cos/buckets/{bucket_id}/test",
@@ -1456,43 +1459,6 @@ async fn update_account(
         Ok(account) => Json(account.to_api_json()).into_response(),
         Err((status, message)) => error_response(status, message),
     }
-}
-
-async fn delete_account(
-    State(state): State<Arc<CosPluginState>>,
-    headers: HeaderMap,
-    Path(account_id): Path<i64>,
-) -> Response {
-    let caller = match authenticate_http_request(&state, &headers).await {
-        Ok(user) => user,
-        Err((status, message)) => return error_response(status, message),
-    };
-    let account = match fetch_account_by_id(&state.pool, account_id).await {
-        Ok(record) => record,
-        Err((status, message)) => return error_response(status, message),
-    };
-    if let Err((status, message)) =
-        check_cos_permission(&state.pool, &caller, PERMISSION_MANAGE, account.project_id).await
-    {
-        return error_response(status, message);
-    }
-    if account.bucket_count > 0 {
-        return error_response(
-            StatusCode::CONFLICT,
-            "该腾讯云账号下仍有关联存储桶，请先解绑或删除关联存储桶。",
-        );
-    }
-    if let Err(error) = sqlx::query("DELETE FROM public.tencent_cos_cosaccount WHERE id = $1")
-        .bind(account_id)
-        .execute(&state.pool)
-        .await
-    {
-        return error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("删除腾讯云账号失败：{error}"),
-        );
-    }
-    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn test_account(
@@ -1988,33 +1954,6 @@ async fn update_bucket(
         Ok(bucket) => Json(bucket.to_api_json()).into_response(),
         Err((status, message)) => error_response(status, message),
     }
-}
-
-async fn delete_bucket(
-    State(state): State<Arc<CosPluginState>>,
-    headers: HeaderMap,
-    Path(bucket_id): Path<i64>,
-) -> Response {
-    let caller = match authenticate_http_request(&state, &headers).await {
-        Ok(user) => user,
-        Err((status, message)) => return error_response(status, message),
-    };
-    if let Err((status, message)) =
-        resolve_bucket_by_id_for_caller(&state.pool, bucket_id, &caller, PERMISSION_MANAGE).await
-    {
-        return error_response(status, message);
-    }
-    if let Err(error) = sqlx::query("DELETE FROM public.tencent_cos_cosbucket WHERE id = $1")
-        .bind(bucket_id)
-        .execute(&state.pool)
-        .await
-    {
-        return error_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("删除 COS 存储桶失败：{error}"),
-        );
-    }
-    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn test_bucket(

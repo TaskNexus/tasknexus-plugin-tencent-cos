@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use axum::ServiceExt;
 use sqlx::postgres::PgPoolOptions;
-use tasknexus_plugin_tencent_cos::{CosPluginState, build_service};
+use tasknexus_plugin_tencent_cos::{CosPluginState, build_service, ensure_fk_on_delete_policies};
 use tracing::info;
 
 fn resolve_worker_threads() -> usize {
@@ -67,6 +67,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         .idle_timeout(std::time::Duration::from_secs(300))
         .connect(&database_url)
         .await?;
+    ensure_fk_on_delete_policies(&pool).await?;
     let state = Arc::new(CosPluginState::new(pool, host_url, internal_token));
     let service = build_service(state);
     let listener = tokio::net::TcpListener::bind(bind_address).await?;
